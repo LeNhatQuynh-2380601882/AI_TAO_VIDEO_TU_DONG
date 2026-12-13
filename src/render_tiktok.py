@@ -39,6 +39,11 @@ from src.tts_subtitles import synthesize_job_narration
 
 BGM_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 
+OPENING_PUNCH_DURATION_SEC = 0.45
+OPENING_PUNCH_ZOOM_DELTA = 0.07
+OPENING_SFX_DURATION_SEC = 0.22
+OPENING_SFX_VOLUME_DB = -16.0
+
 DEFAULT_RED_SPLIT_OPTIONS: dict[str, Any] = {
     "accent_color": "#A80B1A",
     "split_ratio": 0.60,
@@ -836,6 +841,36 @@ def create_red_split_cover_thumbnail(
     return out_path
 
 
+def build_opening_punch_zoompan_expr(
+    frames: int,
+    fps: int,
+    target_end_zoom: float = 1.04,
+    punch_duration_sec: float = OPENING_PUNCH_DURATION_SEC,
+    punch_zoom: float = OPENING_PUNCH_ZOOM_DELTA,
+) -> tuple[str, str, str]:
+    """Build smooth ease-out opening punch-in (1.07 -> 1.00 in first 0.45s) + gentle slow zoom-in.
+
+    Includes a subtle upward entrance glide strictly bounded inside the zoom margin so
+    frame 0.0s..3.0s is immediately alive and never static without risking black edges.
+    """
+    p_frames = max(1, min(frames, int(round(punch_duration_sec * fps))))
+    rest_denom = max(1, frames - p_frames - 1)
+    end_delta = max(0.0, float(target_end_zoom) - 1.0)
+    pz = max(0.01, float(punch_zoom))
+
+    z_expr = (
+        f"if(lt(on,{p_frames}),"
+        f"1.0+{pz:.4f}*pow(1-on/{p_frames},2),"
+        f"1.0+{end_delta:.4f}*((on-{p_frames})/{rest_denom}))"
+    )
+    x_expr = "iw/2-(iw/zoom/2)"
+    y_expr = (
+        f"ih/2-(ih/zoom/2)+"
+        f"if(lt(on,{p_frames}),(ih-ih/zoom)*0.18*pow(1-on/{p_frames},2),0)"
+    )
+    return z_expr, x_expr, y_expr
+
+
 def _render_red_split_scene1_clip(
     top_canvas_png: Path,
     panel_overlay_png: Path,
@@ -845,15 +880,29 @@ def _render_red_split_scene1_clip(
     width: int = 1080,
     height: int = 1920,
     fps: int = 30,
+    opening_punch: bool = True,
 ) -> Path:
-    """Render red_split_beatdrop Scene 1: top 60% smooth zoom-in (1.00->1.04) + bottom red panel."""
+    """Render red_split_beatdrop Scene 1: top 60% opening punch-in (1.07->1.00 in 0.45s) + smooth zoom + red panel."""
     frames = max(1, int(round(duration * fps)))
     n_denom = max(1, frames - 1)
     top_h_even = top_h - (top_h % 2)
 
+    if opening_punch:
+        z_expr, x_expr, y_expr = build_opening_punch_zoompan_expr(
+            frames=frames,
+            fps=fps,
+            target_end_zoom=1.04,
+            punch_duration_sec=OPENING_PUNCH_DURATION_SEC,
+            punch_zoom=OPENING_PUNCH_ZOOM_DELTA,
+        )
+    else:
+        z_expr = f"1.0+0.04*(on/{n_denom})"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+
     filter_complex = (
-        f"[0:v]zoompan=z='1.0+0.04*(on/{n_denom})':"
-        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"[0:v]zoompan=z='{z_expr}':"
+        f"x='{x_expr}':y='{y_expr}':"
         f"d={frames}:s={width}x{top_h_even}:fps={fps},"
         f"pad={width}:{height}:0:0:color=black[top];"
         f"[1:v]format=rgba[panel];"
@@ -905,13 +954,22 @@ def _render_motion_scene_clip(
     height: int = 1920,
     fps: int = 30,
     overlay_png: Path | None = None,
+    opening_punch: bool = False,
 ) -> Path:
     """Render a single smooth-motion scene clip using high-res zoompan (with optional static overlay)."""
     frames = max(1, int(round(duration * fps)))
     n_denom = max(1, frames - 1)
     profile = motion_index % 4
 
-    if profile == 0:
+    if opening_punch:
+        z_expr, x_expr, y_expr = build_opening_punch_zoompan_expr(
+            frames=frames,
+            fps=fps,
+            target_end_zoom=1.09,
+            punch_duration_sec=OPENING_PUNCH_DURATION_SEC,
+            punch_zoom=OPENING_PUNCH_ZOOM_DELTA,
+        )
+    elif profile == 0:
         # Gentle smooth zoom-in
         z_expr = f"1.0+0.09*(on/{n_denom})"
         x_expr = "iw/2-(iw/zoom/2)"
@@ -1068,6 +1126,76 @@ def _generate_ambient_bgm_wav(output_wav: Path, duration: float, sample_rate: in
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(bytes(buf))
+    return output_wav
+
+
+def generate_opening_hook_sfx_wav(
+    output_wav: Path,
+    duration: float = OPENING_SFX_DURATION_SEC,
+    sample_rate: int = 48000,
+) -> Path:
+    """Synthesize a crisp, subtle 0.0s attention-hook SFX (~0.22s soft-whoosh + bright soft pop).
+
+    Designed to be mixed gently at -16 dB right at t=0.0s so frame 0 catches the ear
+    without clipping or overpowering Scene 1 speech.
+    """
+    n_samples = max(1, int(round(duration * sample_rate)))
+    rng = random.Random(303)
+    two_pi = 2.0 * math.pi
+    sin = math.sin
+    exp = math.exp
+    tanh = math.tanh
+
+    hp_l = lp_l = prev_l = 0.0
+    hp_r = lp_r = prev_r = 0.0
+    pop_phase = 0.0
+    pcm = array("h", [0]) * (n_samples * 2)
+
+    for i in range(n_samples):
+        t = i / sample_rate
+        u = i / max(1, n_samples - 1)
+
+        # 1. Short clean air whoosh (0.00s..0.22s) with smooth fast attack & natural fade-out
+        whoosh_att = min(1.0, t / 0.014)
+        whoosh_rel = sin(math.pi * u) ** 1.15 * exp(-u * 1.35)
+        whoosh_env = whoosh_att * whoosh_rel
+        # Sweeping bandpass air texture
+        cutoff_alpha = 0.06 + 0.34 * sin(math.pi * min(1.0, u * 1.15))
+        nl = rng.uniform(-1.0, 1.0)
+        nr = rng.uniform(-1.0, 1.0)
+        hp_l = 0.84 * (hp_l + nl - prev_l)
+        prev_l = nl
+        lp_l = lp_l + cutoff_alpha * (hp_l - lp_l)
+        hp_r = 0.84 * (hp_r + nr - prev_r)
+        prev_r = nr
+        lp_r = lp_r + cutoff_alpha * (hp_r - lp_r)
+        whoosh_l = lp_l * whoosh_env * 0.55
+        whoosh_r = lp_r * whoosh_env * 0.55
+
+        # 2. Bright soft pop transient near t=0.003s..0.11s (clean upward chirp + airy shimmer)
+        pop_val = 0.0
+        if t >= 0.002:
+            tp = t - 0.002
+            pop_freq = 480.0 + 520.0 * (1.0 - exp(-tp * 52.0))
+            pop_phase += two_pi * pop_freq / sample_rate
+            pop_att = min(1.0, tp / 0.004)
+            pop_env = pop_att * exp(-tp * 34.0)
+            shimmer_env = pop_att * exp(-tp * 58.0)
+            pop_val = (sin(pop_phase) * pop_env * 0.58) + (sin(2.0 * pop_phase) * shimmer_env * 0.16)
+
+        # Final micro fade-out in last 8ms to guarantee zero click
+        tail_env = min(1.0, max(0.0, (duration - t) / 0.008))
+        vl = tanh((whoosh_l + pop_val) * 1.05) * 0.72 * tail_env
+        vr = tanh((whoosh_r + pop_val) * 1.05) * 0.72 * tail_env
+        pcm[i * 2] = max(-32767, min(32767, int(vl * 32767.0)))
+        pcm[i * 2 + 1] = max(-32767, min(32767, int(vr * 32767.0)))
+
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(output_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
     return output_wav
 
 
@@ -1430,13 +1558,39 @@ def _mix_and_normalize_audio(
     video_cfg = config["video"]
     sample_rate = int(video_cfg.get("audio_sample_rate", 48000))
     bgm_db = float(video_cfg.get("bgm_volume_db", -22.0))
-    sfx_db = float(video_cfg.get("sfx_volume_db", -14.0))
+    opening_sfx_enabled = bool(video_cfg.get("opening_sfx_enabled", True))
+    opening_sfx_db = float(video_cfg.get("opening_sfx_volume_db", OPENING_SFX_VOLUME_DB))
     target_i = float(video_cfg.get("target_lufs", -14.0))
     target_lra = float(video_cfg.get("target_lra", 11.0))
     target_tp = float(video_cfg.get("target_tp", -1.5))
 
     is_red_split = style == "red_split_beatdrop"
     mixed_raw = work_dir / "audio_mixed_raw.wav"
+
+    opening_sfx_path: Path | None = None
+    if opening_sfx_enabled:
+        opening_sfx_path = generate_opening_hook_sfx_wav(
+            work_dir / "opening_hook_sfx.wav",
+            duration=OPENING_SFX_DURATION_SEC,
+            sample_rate=sample_rate,
+        )
+
+    sfx_input_args = ["-i", str(opening_sfx_path)] if opening_sfx_path is not None else []
+    if opening_sfx_path is not None:
+        sfx_filter = (
+            f"[2:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume={opening_sfx_db:.1f}dB[sfx];"
+        )
+        amix_stage = (
+            f"[narr][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,"
+            f"alimiter=limit=0.95[mix]"
+        )
+    else:
+        sfx_filter = ""
+        amix_stage = (
+            f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"alimiter=limit=0.95[mix]"
+        )
 
     if is_red_split:
         drop_t = float(beat_drop_sec) if beat_drop_sec is not None else min(6.0, total_duration * 0.45)
@@ -1453,8 +1607,8 @@ def _mix_and_normalize_audio(
                 f"[0:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo[narr];"
                 f"[1:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
                 f"atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS[bgm];"
-                f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
-                f"alimiter=limit=0.95[mix]"
+                f"{sfx_filter}"
+                f"{amix_stage}"
             )
         else:
             bgm_input_args = ["-stream_loop", "-1", "-i", str(bgm_source)]
@@ -1466,8 +1620,8 @@ def _mix_and_normalize_audio(
                 f"atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
                 f"afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_start:.3f}:d=0.6,"
                 f"volume='if(lt(t,{drop_t:.3f}),0.126,0.282)':eval=frame[bgm];"
-                f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
-                f"alimiter=limit=0.95[mix]"
+                f"{sfx_filter}"
+                f"{amix_stage}"
             )
 
         cmd_mix = [
@@ -1479,6 +1633,7 @@ def _mix_and_normalize_audio(
             "-i",
             str(narration_wav),
             *bgm_input_args,
+            *sfx_input_args,
             "-filter_complex",
             filter_complex,
             "-map",
@@ -1501,8 +1656,6 @@ def _mix_and_normalize_audio(
         else:
             bgm_input_args = ["-stream_loop", "-1", "-i", str(bgm_source)]
 
-        whoosh_path = _generate_hook_whoosh_wav(work_dir / "hook_whoosh.wav", 0.38, sample_rate)
-
         fade_out_start = max(0.0, total_duration - 1.0)
         filter_complex = (
             f"[0:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo[narr];"
@@ -1510,10 +1663,8 @@ def _mix_and_normalize_audio(
             f"atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_start:.3f}:d=1.0,"
             f"volume={bgm_db:.1f}dB[bgm];"
-            f"[2:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"adelay=40|40,volume={sfx_db:.1f}dB[sfx];"
-            f"[narr][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,"
-            f"alimiter=limit=0.95[mix]"
+            f"{sfx_filter}"
+            f"{amix_stage}"
         )
 
         cmd_mix = [
@@ -1525,8 +1676,7 @@ def _mix_and_normalize_audio(
             "-i",
             str(narration_wav),
             *bgm_input_args,
-            "-i",
-            str(whoosh_path),
+            *sfx_input_args,
             "-filter_complex",
             filter_complex,
             "-map",
@@ -1541,7 +1691,7 @@ def _mix_and_normalize_audio(
             "2",
             str(mixed_raw),
         ]
-        _run_subprocess(cmd_mix, "mix narration, BGM, and hook whoosh")
+        _run_subprocess(cmd_mix, "mix narration, BGM, and opening hook SFX")
 
     # Pass 1: Measure loudness
     pass1_cmd = [
@@ -1959,6 +2109,7 @@ def build_tiktok_video(
                 height=height,
                 fps=fps,
                 overlay_png=label_overlay,
+                opening_punch=(not is_red_split and idx == 0),
             )
         scene_clips.append(clip_mp4)
 

@@ -52,6 +52,7 @@ DEFAULT_VOICE_VOLUME = "+0%"
 DEFAULT_GTTS_TEMPO = 1.28
 DEFAULT_GTTS_PITCH_FACTOR = 1.04
 DEFAULT_HOOK_MAX_DURATION_SEC = 9.5
+DEFAULT_OPENING_LEAD_SEC = 0.02
 HOOK_CLAMP_MAX_ATEMPO = 1.35
 PHRASE_MICRO_PAUSE_SEC = 0.07
 EDGE_CONNECT_TIMEOUT_SEC = 8
@@ -1249,6 +1250,12 @@ def synthesize_job_narration(
         or style_opts.get("hook_max_duration_sec")
         or tts_cfg.get("hook_max_duration_sec", DEFAULT_HOOK_MAX_DURATION_SEC)
     )
+    raw_opening_lead = (
+        job["opening_lead_sec"]
+        if "opening_lead_sec" in job and job["opening_lead_sec"] is not None
+        else tts_cfg.get("opening_lead_sec", DEFAULT_OPENING_LEAD_SEC)
+    )
+    opening_lead_sec = round(max(0.0, float(raw_opening_lead)), 4)
 
     scenes = job.get("scenes") or []
     if not scenes:
@@ -1330,7 +1337,7 @@ def synthesize_job_narration(
                     hook_clamp_tempo = round(hook_clamp_tempo * clamp_tempo, 3)
                     _scale_boundaries(scene_boundaries, 1.0 / clamp_tempo)
 
-            pad_before = 0.12 if idx == 0 else 0.18
+            pad_before = opening_lead_sec if idx == 0 else 0.18
             pad_after = 0.35 if idx < len(scenes) - 1 else 0.45
             min_scene_dur = float(scene.get("duration_sec") or scene.get("min_duration", 2.0))
             scene_dur = max(min_scene_dur, pad_before + speech_dur + pad_after)
@@ -1405,6 +1412,7 @@ def synthesize_job_narration(
         "pitch": pitch,
         "gtts_tempo": gtts_tempo,
         "hook_max_duration_sec": hook_max_duration_sec,
+        "opening_lead_sec": opening_lead_sec,
         "total_duration": round(cursor, 3),
         "narration_wav": str(narration_wav),
         "subtitles_ass": str(ass_path),

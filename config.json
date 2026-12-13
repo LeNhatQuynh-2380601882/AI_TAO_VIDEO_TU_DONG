@@ -12,6 +12,7 @@
     "voice_volume": "+0%",
     "gtts_tempo": 1.28,
     "hook_max_duration_sec": 9.5,
+    "opening_lead_sec": 0.02,
     "trim_silence": true,
     "vocal_presence_eq": true
   },
@@ -33,6 +34,7 @@
     "hook_duration": 5.0,
     "bgm_volume_db": -22.0,
     "sfx_volume_db": -14.0,
+    "opening_sfx_enabled": true,
     "min_duration_sec": 12.0,
     "max_duration_sec": 60.0
   },

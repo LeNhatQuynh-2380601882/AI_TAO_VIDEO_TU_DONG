@@ -123,9 +123,38 @@ URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# 3-Second Rule (Quy tắc 3 giây đầu): weak greeting/filler openers blocked at start of Scene 1
+WEAK_HOOK_OPENER_PATTERNS: list[str] = [
+    r"xin\s+chào",
+    r"chào\s+các\s+bạn",
+    r"chào\s+mọi\s+người",
+    r"hello\s+mọi\s+người",
+    r"hello\s+các\s+bạn",
+    r"hi\s+mọi\s+người",
+    r"hôm\s+nay\s+mình\s+sẽ",
+    r"hôm\s+nay\s+em\s+sẽ",
+    r"lại\s+là\s+mình\s+đây",
+]
+
+WEAK_HOOK_OPENER_REGEX = re.compile(
+    r"^\s*[\"'“”‘’(\[\-—–…]*\s*(" + "|".join(WEAK_HOOK_OPENER_PATTERNS) + r")\b",
+    re.IGNORECASE,
+)
+
+FIRST_CLAUSE_SPLIT_REGEX = re.compile(r"[.!?—,]")
+HOOK_FIRST_CLAUSE_WARN_WORDS = 16
+
 
 def _normalize(text: str) -> str:
     return unicodedata.normalize("NFC", text or "")
+
+
+def extract_first_clause(text: str) -> str:
+    """Return text before the first sentence/clause delimiter (., !, ?, —, or ,)."""
+    cleaned = _normalize(text).strip()
+    if not cleaned:
+        return ""
+    return FIRST_CLAUSE_SPLIT_REGEX.split(cleaned, maxsplit=1)[0].strip()
 
 
 def count_words(text: str) -> int:
@@ -322,6 +351,7 @@ def check_job_policy(
 
     total_words = 0
     hook_word_count = 0
+    hook_first_clause_word_count = 0
     for idx, scene in enumerate(scenes):
         narration = _normalize(str(scene.get("narration", "")))
         field = f"scenes[{idx}].narration"
@@ -344,6 +374,35 @@ def check_job_policy(
             total_words += wc
             if idx == 0:
                 hook_word_count = wc
+                # 3-Second Rule (Quy tắc 3 giây đầu) checks on Scene 1 opener
+                weak_match = WEAK_HOOK_OPENER_REGEX.match(narration)
+                if weak_match:
+                    matched_opener = weak_match.group(1)
+                    errors.append(
+                        {
+                            "code": "WEAK_HOOK_OPENER",
+                            "field": field,
+                            "match": matched_opener,
+                            "message": (
+                                f"Quy tắc 3 giây đầu: cấm mở đầu Scene 1 bằng câu chào/dẫn thừa '{matched_opener}'. "
+                                "Hãy vào thẳng nỗi đau, câu hỏi hoặc điểm gây tò mò ngay từ giây 0.0."
+                            ),
+                        }
+                    )
+                first_clause = extract_first_clause(narration)
+                hook_first_clause_word_count = count_words(first_clause)
+                if hook_first_clause_word_count > HOOK_FIRST_CLAUSE_WARN_WORDS:
+                    warnings.append(
+                        {
+                            "code": "HOOK_FIRST_CLAUSE_LONG",
+                            "field": field,
+                            "match": str(hook_first_clause_word_count),
+                            "message": (
+                                f"Quy tắc 3 giây đầu: vế mở đầu Scene 1 có {hook_first_clause_word_count} từ (> {HOOK_FIRST_CLAUSE_WARN_WORDS} từ). "
+                                "Nên rút gọn hook 0–3s còn 10–14 từ ngắn gọn, dứt khoát để giữ người xem."
+                            ),
+                        }
+                    )
 
         # Optional on-screen text fields (always scanned even on silent visual scenes)
         for extra_key in ("cta_text", "overlay_text", "subtitle_override", "label"):
@@ -525,6 +584,7 @@ def check_job_policy(
         "metrics": {
             "scene_count": len(scenes),
             "hook_word_count": hook_word_count,
+            "hook_first_clause_word_count": hook_first_clause_word_count,
             "hook_word_limit": hook_word_limit,
             "hook_banner_word_count": hook_banner_wc,
             "total_word_count": total_words,
