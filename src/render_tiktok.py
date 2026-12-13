@@ -12,6 +12,7 @@ Produces 1080x1920 30fps H.264 (yuv420p) + AAC 48kHz MP4 normalized to -14 LUFS:
 
 from __future__ import annotations
 
+from array import array
 import json
 import math
 import random
@@ -37,6 +38,305 @@ from src.policy_guard import check_job_file
 from src.tts_subtitles import synthesize_job_narration
 
 BGM_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
+
+DEFAULT_RED_SPLIT_OPTIONS: dict[str, Any] = {
+    "accent_color": "#A80B1A",
+    "split_ratio": 0.60,
+    "divider_height_px": 10,
+    "hide_subtitles_in_red_split": True,
+}
+
+
+def resolve_style_options(job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return normalized (style_name, style_options) for a job dict."""
+    style = str(job.get("style") or "standard").strip().lower()
+    raw_opts = job.get("style_options") if isinstance(job.get("style_options"), dict) else {}
+    opts = {
+        "accent_color": str(raw_opts.get("accent_color") or DEFAULT_RED_SPLIT_OPTIONS["accent_color"]).strip(),
+        "split_ratio": max(0.35, min(0.75, float(raw_opts.get("split_ratio", DEFAULT_RED_SPLIT_OPTIONS["split_ratio"])))),
+        "divider_height_px": max(0, int(raw_opts.get("divider_height_px", DEFAULT_RED_SPLIT_OPTIONS["divider_height_px"]))),
+        "hide_subtitles_in_red_split": bool(
+            raw_opts.get("hide_subtitles_in_red_split", DEFAULT_RED_SPLIT_OPTIONS["hide_subtitles_in_red_split"])
+        ),
+    }
+    return style, opts
+
+
+def _parse_hex_color(color_str: str, fallback: tuple[int, int, int] = (168, 11, 26)) -> tuple[int, int, int]:
+    """Parse '#RRGGBB' or '#RGB' hex color into an (R, G, B) tuple."""
+    raw = (color_str or "").strip().lstrip("#")
+    if len(raw) == 3 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        raw = "".join(c * 2 for c in raw)
+    if len(raw) == 6 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+    return fallback
+
+
+def _load_red_split_font(size: int, config: dict[str, Any] | None = None) -> ImageFont.FreeTypeFont:
+    """Prefer Windows Segoe UI Bold or Arial Bold for Vietnamese red-split typography."""
+    for cand in (r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\arialbd.ttf"):
+        p = Path(cand)
+        if p.exists():
+            return ImageFont.truetype(str(p), size=size)
+    return _load_font(size, bold=True, config=config)
+
+
+def _wrap_multiline_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: int,
+    max_lines: int = 4,
+) -> tuple[list[str], bool]:
+    """Wrap text respecting explicit '\\n' line breaks; returns (lines, overflowed)."""
+    norm = unicodedata.normalize("NFC", text or "").replace("\r\n", "\n").strip()
+    if not norm:
+        return [], False
+
+    lines: list[str] = []
+    overflowed = False
+    for para in norm.split("\n"):
+        words = para.strip().split()
+        if not words:
+            continue
+        current: list[str] = []
+        for word in words:
+            cand = " ".join(current + [word])
+            bbox = draw.textbbox((0, 0), cand, font=font)
+            if current and (bbox[2] - bbox[0]) > max_width:
+                lines.append(" ".join(current))
+                current = [word]
+                if len(lines) >= max_lines:
+                    overflowed = True
+                    break
+            else:
+                current.append(word)
+        if overflowed:
+            break
+        if current:
+            lines.append(" ".join(current))
+            if len(lines) > max_lines:
+                overflowed = True
+                break
+
+    if not overflowed:
+        for ln in lines:
+            bbox = draw.textbbox((0, 0), ln, font=font)
+            if (bbox[2] - bbox[0]) > max_width:
+                overflowed = True
+                break
+    return lines[:max_lines], overflowed
+
+
+def _fit_red_split_hook_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: int = 930,
+    max_height: int = 230,
+    config: dict[str, Any] | None = None,
+) -> tuple[ImageFont.FreeTypeFont, list[str], int]:
+    """Fit bold Vietnamese hook text into red-split safe zone (~52-56px preferred)."""
+    for size in (56, 54, 52, 48, 44, 40, 36):
+        font = _load_red_split_font(size, config=config)
+        lines, overflowed = _wrap_multiline_text(draw, text, font, max_width=max_width, max_lines=4)
+        if not lines:
+            return font, [], size
+        line_gap = max(12, int(round(size * 0.30)))
+        line_h = int(round(size * 1.15))
+        total_h = len(lines) * line_h + max(0, len(lines) - 1) * line_gap
+        if not overflowed and total_h <= max_height:
+            return font, lines, size
+
+    font = _load_red_split_font(36, config=config)
+    lines, _ = _wrap_multiline_text(draw, text, font, max_width=max_width, max_lines=4)
+    return font, lines, 36
+
+
+def create_red_split_panel_overlay(
+    hook_text: str,
+    output_png: str | Path,
+    style_options: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Create 1080x1920 RGBA overlay for red_split_beatdrop Scene 1.
+
+    Top split_ratio (default 60% = 1152px) stays transparent so the motion video
+    shows through; below it renders a crisp white divider bar, solid accent_color
+    panel, white left vertical accent bar, and bold Vietnamese hook text in y=1230..1460.
+    """
+    cfg = config or load_config()
+    width = int(cfg["video"]["width"])
+    height = int(cfg["video"]["height"])
+    opts = {**DEFAULT_RED_SPLIT_OPTIONS, **(style_options or {})}
+
+    split_ratio = max(0.35, min(0.75, float(opts["split_ratio"])))
+    top_h = int(round(height * split_ratio))
+    top_h -= top_h % 2  # keep even for yuv420p
+    divider_h = max(0, int(opts["divider_height_px"]))
+    accent_rgb = _parse_hex_color(str(opts["accent_color"]))
+
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    # Crisp white horizontal divider bar
+    if divider_h > 0:
+        draw.rectangle([0, top_h, width, top_h + divider_h], fill=(255, 255, 255, 255))
+
+    # Solid crimson red bottom panel
+    panel_y0 = top_h + divider_h
+    draw.rectangle([0, panel_y0, width, height], fill=(*accent_rgb, 255))
+
+    clean = unicodedata.normalize("NFC", hook_text or "").strip()
+    if clean:
+        text_x = 86
+        max_text_w = min(930, width - text_x - 56)
+        zone_top = max(panel_y0 + 68, 1230)
+        zone_bottom = min(height - 460, 1460)
+        zone_h = max(140, zone_bottom - zone_top)
+
+        font, lines, font_size = _fit_red_split_hook_text(
+            draw=draw,
+            text=clean,
+            max_width=max_text_w,
+            max_height=zone_h,
+            config=cfg,
+        )
+
+        if lines:
+            line_gap = max(14, int(round(font_size * 0.32)))
+            metrics: list[tuple[str, int, int, int]] = []
+            for ln in lines:
+                bb = draw.textbbox((0, 0), ln, font=font)
+                # (text, width, height, top_offset)
+                metrics.append((ln, bb[2] - bb[0], bb[3] - bb[1], bb[1]))
+
+            total_text_h = sum(m[2] for m in metrics) + line_gap * max(0, len(metrics) - 1)
+            y_start = zone_top + max(0, (zone_h - total_text_h) // 3)
+
+            # Crisp white vertical accent bar on left (x=58, width=8px) matching text block
+            bar_x0 = 58
+            bar_w = 8
+            bar_y0 = max(panel_y0 + 36, y_start - 8)
+            bar_y1 = min(zone_bottom + 24, y_start + total_text_h + 12)
+            # Subtle shadow behind accent bar
+            draw.rounded_rectangle(
+                [bar_x0 + 2, bar_y0 + 3, bar_x0 + bar_w + 2, bar_y1 + 3],
+                radius=4,
+                fill=(0, 0, 0, 150),
+            )
+            draw.rounded_rectangle(
+                [bar_x0, bar_y0, bar_x0 + bar_w, bar_y1],
+                radius=4,
+                fill=(255, 255, 255, 255),
+            )
+
+            # Render bold white Vietnamese lines with crisp dark drop shadow + subtle edge contrast
+            y_cursor = y_start
+            for ln, _lw, lh, top_off in metrics:
+                draw_y = y_cursor - top_off
+                # Crisp dark drop shadow
+                draw.text((text_x + 3, draw_y + 4), ln, font=font, fill=(10, 4, 6, 210))
+                draw.text(
+                    (text_x, draw_y),
+                    ln,
+                    font=font,
+                    fill=(255, 255, 255, 255),
+                    stroke_width=2,
+                    stroke_fill=(20, 4, 8, 175),
+                )
+                y_cursor += lh + line_gap
+
+    out_path = Path(output_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, "PNG")
+    return out_path
+
+
+def create_variant_label_overlay(
+    label_text: str,
+    output_png: str | Path,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Create 1080x1920 transparent PNG with minimalist variant pill at upper-left Safe Zone (x=60, y=250)."""
+    cfg = config or load_config()
+    width = int(cfg["video"]["width"])
+    height = int(cfg["video"]["height"])
+
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    clean = unicodedata.normalize("NFC", label_text or "").strip()
+    out_path = Path(output_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not clean:
+        canvas.save(out_path, "PNG")
+        return out_path
+
+    draw = ImageDraw.Draw(canvas)
+    pill_x0 = 60
+    pill_y0 = 250
+    max_pill_w = min(760, width - pill_x0 - 200)
+    pad_x = 28
+    pad_y = 16
+    dot_space = 22
+
+    font, lines = _fit_text_lines(
+        draw=draw,
+        text=clean,
+        max_width=max_pill_w - pad_x * 2 - dot_space,
+        max_lines=1,
+        max_font_size=34,
+        min_font_size=24,
+        bold=True,
+        config=cfg,
+    )
+    rendered = lines[0] if lines else clean
+    bb = draw.textbbox((0, 0), rendered, font=font)
+    tw = bb[2] - bb[0]
+    th = bb[3] - bb[1]
+
+    pill_w = min(max_pill_w, tw + pad_x * 2 + dot_space)
+    pill_h = max(62, th + pad_y * 2)
+    pill_x1 = pill_x0 + pill_w
+    pill_y1 = pill_y0 + pill_h
+    radius = pill_h // 2
+
+    # Subtle soft shadow
+    shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(shadow)
+    sdraw.rounded_rectangle(
+        [pill_x0 + 2, pill_y0 + 5, pill_x1 + 2, pill_y1 + 5],
+        radius=radius,
+        fill=(0, 0, 0, 125),
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=6))
+    canvas = Image.alpha_composite(canvas, shadow)
+    draw = ImageDraw.Draw(canvas)
+
+    # Sleek translucent dark rounded badge
+    draw.rounded_rectangle(
+        [pill_x0, pill_y0, pill_x1, pill_y1],
+        radius=radius,
+        fill=(14, 16, 22, 192),
+        outline=(255, 255, 255, 95),
+        width=2,
+    )
+
+    # Minimalist crisp accent dot on left
+    dot_r = 6
+    dot_cx = pill_x0 + 24
+    dot_cy = pill_y0 + pill_h // 2
+    draw.ellipse(
+        [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
+        fill=(255, 212, 59, 255),
+    )
+
+    # Crisp white Vietnamese text
+    tx = pill_x0 + pad_x + dot_space - 4
+    ty = pill_y0 + (pill_h - th) // 2 - bb[1]
+    draw.text((tx + 1, ty + 2), rendered, font=font, fill=(0, 0, 0, 160))
+    draw.text((tx, ty), rendered, font=font, fill=(255, 255, 255, 255))
+
+    canvas.save(out_path, "PNG")
+    return out_path
 
 
 def _run_subprocess(
@@ -239,11 +539,14 @@ def create_cta_cart_overlay(
     cta_text: str,
     output_png: str | Path,
     config: dict[str, Any] | None = None,
+    pill_x: int | None = None,
+    pill_y: int | None = None,
 ) -> Path:
     """Create 1080x1920 transparent PNG with bottom-left CTA yellow-cart pointer badge.
 
-    Placed strictly inside Safe Zone (x >= 68, y in [1330, 1432]) so it sits cleanly
-    below subtitles (y <= 1310) and directly above TikTok's bottom-left yellow cart (y >= 1440).
+    Default placement sits strictly inside Safe Zone (x >= 68, y in [1330, 1432]) below
+    subtitles and directly above TikTok's bottom-left yellow cart. Optional pill_x/pill_y
+    override allows custom placement (e.g. x=64, y=1390 for red_split_beatdrop).
     """
     cfg = config or load_config()
     width = int(cfg["video"]["width"])
@@ -256,13 +559,17 @@ def create_cta_cart_overlay(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     draw = ImageDraw.Draw(canvas)
-    safe_left = max(68, int(safe.get("left", 60)) + 8)
+    safe_left = int(pill_x) if pill_x is not None else max(68, int(safe.get("left", 60)) + 8)
     safe_bottom_y = height - int(safe.get("bottom", 480))  # 1440
     # Leave room for pointer arrow tip ending cleanly at safe_bottom_y - 8 (1432)
     arrow_h = 22
-    pill_h = 78
-    pill_y1 = safe_bottom_y - arrow_h - 10  # 1408
-    pill_y0 = pill_y1 - pill_h  # 1330
+    pill_h = 74 if pill_y is not None else 78
+    if pill_y is not None:
+        pill_y0 = int(pill_y)
+        pill_y1 = pill_y0 + pill_h
+    else:
+        pill_y1 = safe_bottom_y - arrow_h - 10  # 1408
+        pill_y0 = pill_y1 - pill_h  # 1330
 
     icon_box_w = 56
     max_pill_w = min(640, width - safe_left - max(190, int(safe.get("right", 180)) + 10))
@@ -439,6 +746,156 @@ def _prepare_scene_canvas(src_image: Path, dst_png: Path, canvas_w: int = 1620, 
     return dst_png
 
 
+def _resolve_scene_image_path(raw_path: str | Path, job_dir: Path) -> Path:
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = job_dir / p
+    return p
+
+
+def _prepare_red_split_top_canvas(
+    scene: dict[str, Any],
+    job_dir: Path,
+    dst_png: Path,
+    canvas_w: int = 1620,
+    canvas_h: int = 1728,
+) -> Path:
+    """Prepare the top 60% image canvas for red_split_beatdrop Scene 1.
+
+    Supports side-by-side `split_images: [left_path, right_path]` stitched cleanly
+    with a crisp center seam, or falls back to single `image` / `image_path`.
+    """
+    split_imgs = scene.get("split_images")
+    dst_png.parent.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(split_imgs, (list, tuple)) and len(split_imgs) >= 2:
+        left_path = _resolve_scene_image_path(split_imgs[0], job_dir)
+        right_path = _resolve_scene_image_path(split_imgs[1], job_dir)
+        half_w = canvas_w // 2
+        right_w = canvas_w - half_w
+        stitched = Image.new("RGB", (canvas_w, canvas_h))
+        with Image.open(left_path) as l_raw:
+            left_fit = ImageOps.fit(l_raw.convert("RGB"), (half_w, canvas_h), method=Image.Resampling.LANCZOS)
+            stitched.paste(left_fit, (0, 0))
+        with Image.open(right_path) as r_raw:
+            right_fit = ImageOps.fit(r_raw.convert("RGB"), (right_w, canvas_h), method=Image.Resampling.LANCZOS)
+            stitched.paste(right_fit, (half_w, 0))
+        stitched.save(dst_png, "PNG")
+        return dst_png
+
+    single_ref = scene.get("image") or scene.get("image_path")
+    if not single_ref:
+        raise ValueError("Scene 1 requires either 'split_images' (2 paths) or 'image'/'image_path'.")
+    single_path = _resolve_scene_image_path(single_ref, job_dir)
+    with Image.open(single_path) as img:
+        fitted = ImageOps.fit(img.convert("RGB"), (canvas_w, canvas_h), method=Image.Resampling.LANCZOS)
+        fitted.save(dst_png, "PNG")
+    return dst_png
+
+
+def create_red_split_cover_thumbnail(
+    scene: dict[str, Any],
+    job_dir: Path,
+    hook_text: str,
+    output_png: str | Path,
+    style_options: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Render Scene 1's iconic 60/40 split red-panel composition cleanly as 1080x1920 cover.png."""
+    cfg = config or load_config()
+    width = int(cfg["video"]["width"])
+    height = int(cfg["video"]["height"])
+    opts = {**DEFAULT_RED_SPLIT_OPTIONS, **(style_options or {})}
+
+    split_ratio = max(0.35, min(0.75, float(opts["split_ratio"])))
+    top_h = int(round(height * split_ratio))
+    top_h -= top_h % 2
+
+    out_path = Path(output_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_top = out_path.parent / "_tmp_red_split_top.png"
+    tmp_panel = out_path.parent / "_tmp_red_split_panel.png"
+
+    try:
+        _prepare_red_split_top_canvas(scene, job_dir, tmp_top, canvas_w=width, canvas_h=top_h)
+        create_red_split_panel_overlay(hook_text, tmp_panel, style_options=opts, config=cfg)
+
+        base = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+        with Image.open(tmp_top) as top_img:
+            base.paste(top_img.convert("RGBA"), (0, 0))
+        with Image.open(tmp_panel) as panel_img:
+            base = Image.alpha_composite(base, panel_img.convert("RGBA"))
+        base.convert("RGB").save(out_path, "PNG")
+    finally:
+        for tmp in (tmp_top, tmp_panel):
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    return out_path
+
+
+def _render_red_split_scene1_clip(
+    top_canvas_png: Path,
+    panel_overlay_png: Path,
+    output_mp4: Path,
+    duration: float,
+    top_h: int = 1152,
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 30,
+) -> Path:
+    """Render red_split_beatdrop Scene 1: top 60% smooth zoom-in (1.00->1.04) + bottom red panel."""
+    frames = max(1, int(round(duration * fps)))
+    n_denom = max(1, frames - 1)
+    top_h_even = top_h - (top_h % 2)
+
+    filter_complex = (
+        f"[0:v]zoompan=z='1.0+0.04*(on/{n_denom})':"
+        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"d={frames}:s={width}x{top_h_even}:fps={fps},"
+        f"pad={width}:{height}:0:0:color=black[top];"
+        f"[1:v]format=rgba[panel];"
+        f"[top][panel]overlay=0:0:shortest=1,format=yuv420p,setsar=1[vout]"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(top_canvas_png),
+        "-loop",
+        "1",
+        "-t",
+        f"{frames / fps:.4f}",
+        "-i",
+        str(panel_overlay_png),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[vout]",
+        "-t",
+        f"{frames / fps:.4f}",
+        "-r",
+        str(fps),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "17",
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        str(output_mp4),
+    ]
+    _run_subprocess(cmd, f"render red_split Scene 1 clip {output_mp4.name}")
+    return output_mp4
+
+
 def _render_motion_scene_clip(
     canvas_png: Path,
     output_mp4: Path,
@@ -447,8 +904,9 @@ def _render_motion_scene_clip(
     width: int = 1080,
     height: int = 1920,
     fps: int = 30,
+    overlay_png: Path | None = None,
 ) -> Path:
-    """Render a single smooth-motion scene clip using high-res zoompan."""
+    """Render a single smooth-motion scene clip using high-res zoompan (with optional static overlay)."""
     frames = max(1, int(round(duration * fps)))
     n_denom = max(1, frames - 1)
     profile = motion_index % 4
@@ -474,36 +932,77 @@ def _render_motion_scene_clip(
         x_expr = f"(iw-iw/zoom)*(1-(on/{n_denom}))"
         y_expr = "ih/2-(ih/zoom/2)"
 
-    vf = (
-        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
-        f"d={frames}:s={width}x{height}:fps={fps},"
-        f"format=yuv420p,setsar=1"
-    )
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(canvas_png),
-        "-vf",
-        vf,
-        "-t",
-        f"{frames / fps:.4f}",
-        "-r",
-        str(fps),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "17",
-        "-pix_fmt",
-        "yuv420p",
-        "-an",
-        str(output_mp4),
-    ]
+    if overlay_png is not None:
+        filter_complex = (
+            f"[0:v]zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
+            f"d={frames}:s={width}x{height}:fps={fps}[base];"
+            f"[1:v]format=rgba[ov];"
+            f"[base][ov]overlay=0:0:shortest=1,format=yuv420p,setsar=1[vout]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(canvas_png),
+            "-loop",
+            "1",
+            "-t",
+            f"{frames / fps:.4f}",
+            "-i",
+            str(overlay_png),
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[vout]",
+            "-t",
+            f"{frames / fps:.4f}",
+            "-r",
+            str(fps),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            str(output_mp4),
+        ]
+    else:
+        vf = (
+            f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
+            f"d={frames}:s={width}x{height}:fps={fps},"
+            f"format=yuv420p,setsar=1"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(canvas_png),
+            "-vf",
+            vf,
+            "-t",
+            f"{frames / fps:.4f}",
+            "-r",
+            str(fps),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            str(output_mp4),
+        ]
     _run_subprocess(cmd, f"render scene motion clip {output_mp4.name}")
     return output_mp4
 
@@ -601,6 +1100,304 @@ def _generate_hook_whoosh_wav(output_wav: Path, duration: float = 0.38, sample_r
     return output_wav
 
 
+def generate_beatdrop_bgm_wav(
+    output_wav: Path,
+    total_duration: float,
+    beat_drop_sec: float,
+    sample_rate: int = 48000,
+    bpm: float = 120.0,
+) -> Path:
+    """Synthesize a clean royalty-free Chill-Trap / R&B beat-drop track (48kHz stereo, pure Python).
+
+    - Intro (0s .. beat_drop_sec): warm minor R&B synth pad + subtle muffled pulse (~ -18 dB).
+    - Drop (beat_drop_sec .. total_duration): punchy kick, tight snare/clap on 2 & 4, rolling
+      120 BPM hi-hat groove, warm 808 bassline, and Rhodes-like chord stabs (~ -11 dB),
+      fading out smoothly in the final 0.6s.
+    """
+    n_samples = max(1, int(round(total_duration * sample_rate)))
+    drop_sample = max(0, min(n_samples, int(round(beat_drop_sec * sample_rate))))
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+
+    sin = math.sin
+    exp = math.exp
+    tanh = math.tanh
+    two_pi = 2.0 * math.pi
+    rng = random.Random(108)
+
+    left = array("f", [0.0]) * n_samples
+    right = array("f", [0.0]) * n_samples
+
+    def _add_mono(buf_src: array, start_idx: int, gain_l: float, gain_r: float) -> None:
+        end_idx = min(n_samples, start_idx + len(buf_src))
+        if start_idx >= n_samples or end_idx <= 0:
+            return
+        src_off = max(0, -start_idx)
+        dst_off = max(0, start_idx)
+        count = end_idx - dst_off
+        for k in range(count):
+            v = buf_src[src_off + k]
+            left[dst_off + k] += v * gain_l
+            right[dst_off + k] += v * gain_r
+
+    # --- 1. Precompute drum & FX one-shots ---
+    # Punchy 808/Trap Kick (0.28s)
+    kick_n = int(0.28 * sample_rate)
+    kick_buf = array("f", [0.0]) * kick_n
+    phase = 0.0
+    for i in range(kick_n):
+        t = i / sample_rate
+        freq = 47.0 + 108.0 * exp(-t * 36.0)
+        phase += two_pi * freq / sample_rate
+        body = sin(phase) * exp(-t * 10.5)
+        click = sin(two_pi * 1200.0 * t) * exp(-t * 180.0) * 0.28
+        env = min(1.0, t / 0.0025)
+        kick_buf[i] = tanh((body + click) * 1.45) * env
+
+    # Tight Snare / Stereo Handclap (0.20s)
+    snare_n = int(0.20 * sample_rate)
+    snare_l = array("f", [0.0]) * snare_n
+    snare_r = array("f", [0.0]) * snare_n
+    hp_l = lp_l = hp_r = lp_r = 0.0
+    prev_nl = prev_nr = 0.0
+    for i in range(snare_n):
+        t = i / sample_rate
+        # 3 micro-layered clap bursts + smooth crisp tail
+        clap_env = (
+            exp(-t * 45.0)
+            + (0.75 * exp(-((t - 0.011) * 55.0)) if t >= 0.011 else 0.0)
+            + (0.60 * exp(-((t - 0.022) * 28.0)) if t >= 0.022 else 0.0)
+        ) * 0.55
+        tone = sin(two_pi * (195.0 - 45.0 * min(1.0, t * 20.0)) * t) * exp(-t * 28.0) * 0.45
+        nl = rng.uniform(-1.0, 1.0)
+        nr = rng.uniform(-1.0, 1.0)
+        # Bandpass feel: simple 1-pole highpass then lowpass
+        hp_l = 0.78 * (hp_l + nl - prev_nl)
+        prev_nl = nl
+        lp_l = lp_l + 0.38 * (hp_l - lp_l)
+        hp_r = 0.78 * (hp_r + nr - prev_nr)
+        prev_nr = nr
+        lp_r = lp_r + 0.38 * (hp_r - lp_r)
+        snare_l[i] = (tone + lp_l * clap_env) * 0.82
+        snare_r[i] = (tone + lp_r * clap_env) * 0.82
+
+    # Closed Hi-Hat (0.045s) & Open Hi-Hat (0.14s)
+    def _make_hat(dur: float, decay: float) -> array:
+        hn = int(dur * sample_rate)
+        hb = array("f", [0.0]) * hn
+        hp = prev_x = 0.0
+        for i in range(hn):
+            t = i / sample_rate
+            x = rng.uniform(-1.0, 1.0)
+            hp = 0.88 * (hp + x - prev_x)
+            prev_x = x
+            shimmer = 0.25 * sin(two_pi * 6400.0 * t) * sin(two_pi * 9200.0 * t)
+            env = min(1.0, t / 0.0015) * exp(-t * decay)
+            hb[i] = (hp * 0.85 + shimmer) * env
+        return hb
+
+    hat_closed = _make_hat(0.045, 78.0)
+    hat_open = _make_hat(0.14, 22.0)
+
+    # Pre-drop soft air riser (0.60s leading into beat_drop_sec)
+    riser_n = int(0.60 * sample_rate)
+    riser_buf = array("f", [0.0]) * riser_n
+    lp = 0.0
+    for i in range(riser_n):
+        u = i / max(1, riser_n - 1)
+        alpha = 0.02 + 0.26 * (u * u)
+        lp = lp + alpha * (rng.uniform(-1.0, 1.0) - lp)
+        swell = (u ** 2.2) * (1.0 - max(0.0, (u - 0.94) / 0.06))
+        riser_buf[i] = lp * swell * 0.28
+
+    # Subtle muffled intro pulse (0.14s)
+    pulse_n = int(0.14 * sample_rate)
+    pulse_buf = array("f", [0.0]) * pulse_n
+    for i in range(pulse_n):
+        t = i / sample_rate
+        env = min(1.0, t / 0.012) * exp(-t * 24.0)
+        pulse_buf[i] = sin(two_pi * (78.0 - 22.0 * min(1.0, t * 10.0)) * t) * env * 0.40
+
+    # --- 2. Precompute Minor R&B Chords (Fm9 -> DbMaj9 -> AbMaj7 -> Eb6/9) ---
+    # Frequencies for Rhodes stabs and 808 bass roots
+    chord_defs = [
+        (58.27 * 0.7492, (174.61, 207.65, 261.63, 311.13, 392.00)),  # Fm9  (F1 ~43.65Hz)
+        (69.30,          (138.59, 174.61, 207.65, 261.63, 311.13)),  # DbMaj9 (Db2)
+        (51.91,          (207.65, 261.63, 311.13, 392.00)),          # AbMaj7 (Ab1)
+        (77.78,          (155.56, 196.00, 233.08, 261.63, 349.23)),  # Eb6/9  (Eb2)
+    ]
+
+    # Precompute 1-shot Rhodes chord stabs (1.15s each) & 808 bass notes (0.85s each)
+    rhodes_n = int(1.15 * sample_rate)
+    bass_n = int(0.85 * sample_rate)
+    rhodes_bufs_l: list[array] = []
+    rhodes_bufs_r: list[array] = []
+    bass_bufs: list[array] = []
+
+    for root_f, notes in chord_defs:
+        rl = array("f", [0.0]) * rhodes_n
+        rr = array("f", [0.0]) * rhodes_n
+        n_notes = len(notes)
+        inv_n = 1.0 / n_notes
+        for i in range(rhodes_n):
+            t = i / sample_rate
+            att = min(1.0, t / 0.010)
+            body_env = att * exp(-t * 2.15)
+            bell_env = att * exp(-t * 14.0)
+            sl = 0.0
+            sr = 0.0
+            for idx_f, f in enumerate(notes):
+                w = two_pi * f * t
+                tone = sin(w) * body_env + 0.24 * sin(2.0 * w) * bell_env + 0.08 * sin(3.0 * w) * bell_env
+                pan = (idx_f / max(1, n_notes - 1)) * 0.5 + 0.25  # 0.25 .. 0.75
+                sl += tone * (1.0 - pan * 0.45)
+                sr += tone * (0.55 + pan * 0.45)
+            rl[i] = sl * inv_n
+            rr[i] = sr * inv_n
+        rhodes_bufs_l.append(rl)
+        rhodes_bufs_r.append(rr)
+
+        bb = array("f", [0.0]) * bass_n
+        # Ensure strong audibility on phone speakers via warm 2nd harmonic
+        f_sub = root_f if root_f >= 50.0 else root_f * 2.0
+        for i in range(bass_n):
+            t = i / sample_rate
+            att = min(1.0, t / 0.018)  # subtle sidechain pocket behind kick transient
+            rel = min(1.0, max(0.0, (0.85 - t) / 0.08))
+            env = att * rel * exp(-t * 1.45)
+            fund = sin(two_pi * f_sub * t)
+            harm2 = 0.38 * sin(two_pi * (f_sub * 2.0) * t)
+            harm3 = 0.12 * sin(two_pi * (f_sub * 3.0) * t)
+            bb[i] = tanh((fund + harm2 + harm3) * 1.35) * env
+        bass_bufs.append(bb)
+
+    # --- 3. Synthesize Intro (0 .. beat_drop_sec): Warm minor R&B pad + muffled pulse ---
+    beat_sec = 60.0 / max(60.0, bpm)
+    sixteenth_sec = beat_sec / 4.0
+    intro_chords = [chord_defs[0][1], chord_defs[1][1]]  # Fm9 -> DbMaj9
+    intro_chord_len = 2.0  # 1 bar at 120 BPM
+    intro_gain = 0.56  # ~ -18 dBFS warm bed ducked under voiceover
+
+    for i in range(drop_sample):
+        t = i / sample_rate
+        fade_in = min(1.0, t / 0.45)
+        # Gentle dip right before drop for punchier contrast
+        pre_drop_t = (drop_sample - i) / sample_rate
+        pre_drop_dip = 1.0 if pre_drop_t > 0.18 else max(0.25, pre_drop_t / 0.18)
+
+        c_pos = (t / intro_chord_len) % 2.0
+        c_idx = int(c_pos)
+        c_frac = c_pos - c_idx
+        nxt_idx = 1 - c_idx
+        xf = max(0.0, (c_frac - 0.80) / 0.20) if c_frac > 0.80 else 0.0
+
+        lfo = 0.86 + 0.14 * sin(two_pi * 0.5 * t)
+        c_a = intro_chords[c_idx]
+        c_b = intro_chords[nxt_idx]
+        sl = sr = 0.0
+        for j in range(4):
+            fa = c_a[j]
+            fb = c_b[j]
+            sa = sin(two_pi * fa * t) * 0.78 + sin(two_pi * (fa * 0.5) * t) * 0.22
+            sb = sin(two_pi * fb * t) * 0.78 + sin(two_pi * (fb * 0.5) * t) * 0.22
+            s = sa * (1.0 - xf) + sb * xf
+            if j % 2 == 0:
+                sl += s * 0.62
+                sr += s * 0.45
+            else:
+                sl += s * 0.45
+                sr += s * 0.62
+        scale = intro_gain * fade_in * pre_drop_dip * lfo * 0.38
+        left[i] += sl * scale
+        right[i] += sr * scale
+
+    # Subtle muffled pulse on each intro beat
+    t_pulse = 0.0
+    while t_pulse + 0.25 < beat_drop_sec:
+        p_idx = int(round(t_pulse * sample_rate))
+        _add_mono(pulse_buf, p_idx, intro_gain * 0.55, intro_gain * 0.55)
+        t_pulse += beat_sec
+
+    # Smooth riser right into beat drop
+    if drop_sample > int(0.3 * sample_rate):
+        riser_start = max(0, drop_sample - riser_n)
+        _add_mono(riser_buf, riser_start, intro_gain * 1.15, intro_gain * 1.15)
+
+    # --- 4. Synthesize Drop (beat_drop_sec .. total_duration): Chill-Trap / R&B Groove ---
+    drop_gain = 0.92  # Energetic showcase level (~ -11 dBFS RMS)
+    drop_dur = max(0.0, total_duration - beat_drop_sec)
+    total_steps = int(math.ceil(drop_dur / sixteenth_sec)) + 1
+
+    for step in range(total_steps):
+        step_t = beat_drop_sec + step * sixteenth_sec
+        if step_t >= total_duration:
+            break
+        s_idx = int(round(step_t * sample_rate))
+        bar_idx = (step // 16) % len(chord_defs)
+        step_in_bar = step % 16
+
+        # Punchy Kick on beat 1 (0), syncopated 2.5 (6), and 3.5 (10)
+        if step_in_bar in (0, 6, 10):
+            k_vel = 1.0 if step_in_bar == 0 else (0.88 if step_in_bar == 10 else 0.82)
+            _add_mono(kick_buf, s_idx, drop_gain * 0.72 * k_vel, drop_gain * 0.72 * k_vel)
+
+        # Warm 808 bassline following chord roots
+        if step_in_bar in (0, 6, 10):
+            b_vel = 0.92 if step_in_bar == 0 else 0.76
+            _add_mono(bass_bufs[bar_idx], s_idx, drop_gain * 0.62 * b_vel, drop_gain * 0.62 * b_vel)
+
+        # Tight Snare / Clap on beats 2 & 4 (steps 4, 12)
+        if step_in_bar in (4, 12):
+            end_i = min(n_samples, s_idx + snare_n)
+            cnt = end_i - s_idx
+            g = drop_gain * 0.56
+            for k in range(cnt):
+                left[s_idx + k] += snare_l[k] * g
+                right[s_idx + k] += snare_r[k] * g
+
+        # Rolling Hi-Hat groove: crisp 8th notes + subtle 16th-note trap roll near bar end
+        if step_in_bar % 2 == 0:
+            is_open = (step_in_bar == 14 and bar_idx % 2 == 1)
+            vel = 0.42 if step_in_bar % 4 == 0 else 0.28
+            pan_l = 0.92 if (step_in_bar % 4 == 0) else 0.72
+            pan_r = 0.72 if (step_in_bar % 4 == 0) else 0.92
+            hb = hat_open if is_open else hat_closed
+            _add_mono(hb, s_idx, drop_gain * vel * pan_l, drop_gain * vel * pan_r)
+        elif step_in_bar in (13, 15) and (bar_idx % 2 == 0):
+            _add_mono(hat_closed, s_idx, drop_gain * 0.22, drop_gain * 0.30)
+
+        # Rhodes-like electric piano chord stabs on beat 1 (0) and syncopated 3.5 (10)
+        if step_in_bar in (0, 10):
+            r_vel = 0.70 if step_in_bar == 0 else 0.52
+            rl = rhodes_bufs_l[bar_idx]
+            rr = rhodes_bufs_r[bar_idx]
+            end_i = min(n_samples, s_idx + rhodes_n)
+            cnt = end_i - s_idx
+            g = drop_gain * r_vel
+            for k in range(cnt):
+                left[s_idx + k] += rl[k] * g
+                right[s_idx + k] += rr[k] * g
+
+    # --- 5. Master soft limiting + smooth 0.6s outro fade-out + 16-bit PCM WAV export ---
+    fade_out_samples = min(n_samples, int(round(0.60 * sample_rate)))
+    fade_start = n_samples - fade_out_samples
+    pcm = array("h", [0]) * (n_samples * 2)
+    for i in range(n_samples):
+        env = 1.0
+        if i >= fade_start and fade_out_samples > 0:
+            env = max(0.0, (n_samples - i) / fade_out_samples)
+        vl = tanh(left[i] * 1.05) * env
+        vr = tanh(right[i] * 1.05) * env
+        pcm[i * 2] = max(-32767, min(32767, int(vl * 32767.0)))
+        pcm[i * 2 + 1] = max(-32767, min(32767, int(vr * 32767.0)))
+
+    with wave.open(str(output_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+    return output_wav
+
+
 def _find_bgm_file(job: dict[str, Any], job_dir: Path, config: dict[str, Any]) -> Path | None:
     if job.get("bgm_path"):
         cand = Path(job["bgm_path"])
@@ -626,8 +1423,10 @@ def _mix_and_normalize_audio(
     work_dir: Path,
     total_duration: float,
     config: dict[str, Any],
+    style: str = "standard",
+    beat_drop_sec: float | None = None,
 ) -> Path:
-    """Mix narration + BGM (or ambient bed) + hook whoosh and 2-pass loudnorm to -14 LUFS."""
+    """Mix narration + BGM (or ambient/beat-drop bed) + optional SFX and 2-pass loudnorm to -14 LUFS."""
     video_cfg = config["video"]
     sample_rate = int(video_cfg.get("audio_sample_rate", 48000))
     bgm_db = float(video_cfg.get("bgm_volume_db", -22.0))
@@ -636,54 +1435,113 @@ def _mix_and_normalize_audio(
     target_lra = float(video_cfg.get("target_lra", 11.0))
     target_tp = float(video_cfg.get("target_tp", -1.5))
 
-    if bgm_source is None:
-        bgm_path = _generate_ambient_bgm_wav(work_dir / "ambient_bgm.wav", total_duration, sample_rate)
-        bgm_input_args = ["-i", str(bgm_path)]
-    else:
-        bgm_input_args = ["-stream_loop", "-1", "-i", str(bgm_source)]
-
-    whoosh_path = _generate_hook_whoosh_wav(work_dir / "hook_whoosh.wav", 0.38, sample_rate)
+    is_red_split = style == "red_split_beatdrop"
     mixed_raw = work_dir / "audio_mixed_raw.wav"
 
-    fade_out_start = max(0.0, total_duration - 1.0)
-    filter_complex = (
-        f"[0:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo[narr];"
-        f"[1:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
-        f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_start:.3f}:d=1.0,"
-        f"volume={bgm_db:.1f}dB[bgm];"
-        f"[2:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"adelay=40|40,volume={sfx_db:.1f}dB[sfx];"
-        f"[narr][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,"
-        f"alimiter=limit=0.95[mix]"
-    )
+    if is_red_split:
+        drop_t = float(beat_drop_sec) if beat_drop_sec is not None else min(6.0, total_duration * 0.45)
+        if bgm_source is None:
+            bgm_path = generate_beatdrop_bgm_wav(
+                work_dir / "beatdrop_bgm.wav",
+                total_duration=total_duration,
+                beat_drop_sec=drop_t,
+                sample_rate=sample_rate,
+            )
+            bgm_input_args = ["-i", str(bgm_path)]
+            # Built-in beatdrop_bgm already carries -18dB intro, -11dB drop, and 0.6s outro fade
+            filter_complex = (
+                f"[0:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo[narr];"
+                f"[1:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS[bgm];"
+                f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+                f"alimiter=limit=0.95[mix]"
+            )
+        else:
+            bgm_input_args = ["-stream_loop", "-1", "-i", str(bgm_source)]
+            fade_out_start = max(0.0, total_duration - 0.6)
+            # Duck custom BGM to ~ -18dB during Scene 1 voiceover, then boost to ~ -11dB on beat drop
+            filter_complex = (
+                f"[0:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo[narr];"
+                f"[1:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_start:.3f}:d=0.6,"
+                f"volume='if(lt(t,{drop_t:.3f}),0.126,0.282)':eval=frame[bgm];"
+                f"[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+                f"alimiter=limit=0.95[mix]"
+            )
 
-    cmd_mix = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(narration_wav),
-        *bgm_input_args,
-        "-i",
-        str(whoosh_path),
-        "-filter_complex",
-        filter_complex,
-        "-map",
-        "[mix]",
-        "-t",
-        f"{total_duration:.3f}",
-        "-c:a",
-        "pcm_s16le",
-        "-ar",
-        str(sample_rate),
-        "-ac",
-        "2",
-        str(mixed_raw),
-    ]
-    _run_subprocess(cmd_mix, "mix narration, BGM, and hook whoosh")
+        cmd_mix = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(narration_wav),
+            *bgm_input_args,
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[mix]",
+            "-t",
+            f"{total_duration:.3f}",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "2",
+            str(mixed_raw),
+        ]
+        _run_subprocess(cmd_mix, "mix narration and beat-drop BGM")
+    else:
+        if bgm_source is None:
+            bgm_path = _generate_ambient_bgm_wav(work_dir / "ambient_bgm.wav", total_duration, sample_rate)
+            bgm_input_args = ["-i", str(bgm_path)]
+        else:
+            bgm_input_args = ["-stream_loop", "-1", "-i", str(bgm_source)]
+
+        whoosh_path = _generate_hook_whoosh_wav(work_dir / "hook_whoosh.wav", 0.38, sample_rate)
+
+        fade_out_start = max(0.0, total_duration - 1.0)
+        filter_complex = (
+            f"[0:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo[narr];"
+            f"[1:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_start:.3f}:d=1.0,"
+            f"volume={bgm_db:.1f}dB[bgm];"
+            f"[2:a]aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"adelay=40|40,volume={sfx_db:.1f}dB[sfx];"
+            f"[narr][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,"
+            f"alimiter=limit=0.95[mix]"
+        )
+
+        cmd_mix = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(narration_wav),
+            *bgm_input_args,
+            "-i",
+            str(whoosh_path),
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[mix]",
+            "-t",
+            f"{total_duration:.3f}",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "2",
+            str(mixed_raw),
+        ]
+        _run_subprocess(cmd_mix, "mix narration, BGM, and hook whoosh")
 
     # Pass 1: Measure loudness
     pass1_cmd = [
@@ -824,7 +1682,7 @@ def run_technical_qc(
 
     expected_w = int(video_cfg.get("width", 1080))
     expected_h = int(video_cfg.get("height", 1920))
-    min_dur = float(video_cfg.get("min_duration_sec", 15.0))
+    min_dur = float(video_cfg.get("min_duration_sec", 12.0))
     max_dur = float(video_cfg.get("max_duration_sec", 60.0))
 
     if v_stream:
@@ -866,8 +1724,8 @@ def run_technical_qc(
         checks["fps_approx_30"] = False
         errors.append("No video stream found in final.mp4.")
 
-    checks["duration_15_to_60s"] = (min_dur <= duration <= max_dur)
-    if not checks["duration_15_to_60s"]:
+    checks["duration_12_to_60s"] = (min_dur <= duration <= max_dur)
+    if not checks["duration_12_to_60s"]:
         errors.append(f"Duration {duration:.2f}s outside allowed [{min_dur:.0f}s, {max_dur:.0f}s] range.")
 
     if a_stream:
@@ -986,16 +1844,25 @@ def build_tiktok_video(
         policy_path = jdir / "policy_report.json"
         policy_report = read_json(policy_path) if policy_path.exists() else {"status": "SKIPPED"}
 
+    style, style_opts = resolve_style_options(job)
+    is_red_split = style == "red_split_beatdrop"
+
     # Validate scene images exist before spending TTS/render time
     scenes = job.get("scenes") or []
-    resolved_images: list[Path] = []
+    resolved_images: list[Path | None] = []
     for idx, scene in enumerate(scenes):
-        img_ref = scene.get("image")
+        if is_red_split and idx == 0 and isinstance(scene.get("split_images"), (list, tuple)) and len(scene["split_images"]) >= 2:
+            for side_idx, side_ref in enumerate(scene["split_images"][:2]):
+                side_path = _resolve_scene_image_path(side_ref, jdir)
+                if not side_path.exists():
+                    raise FileNotFoundError(f"Scene 1 split_images[{side_idx}] not found: {side_path}")
+            resolved_images.append(None)
+            continue
+
+        img_ref = scene.get("image") or scene.get("image_path")
         if not img_ref:
-            raise ValueError(f"Scene {idx + 1} missing 'image' field.")
-        img_path = Path(img_ref)
-        if not img_path.is_absolute():
-            img_path = jdir / img_path
+            raise ValueError(f"Scene {idx + 1} missing 'image' (or 'image_path') field.")
+        img_path = _resolve_scene_image_path(img_ref, jdir)
         if not img_path.exists():
             raise FileNotFoundError(f"Scene {idx + 1} image not found: {img_path}")
         resolved_images.append(img_path)
@@ -1008,8 +1875,9 @@ def build_tiktok_video(
     total_duration = float(timeline["total_duration"])
     narration_wav = Path(timeline["narration_wav"])
     timeline_scenes = timeline["scenes"]
+    beat_drop_sec = timeline.get("beat_drop_sec")
 
-    # 3. Mix audio (Narration + BGM/Ambient + Hook Whoosh) & normalize to -14 LUFS
+    # 3. Mix audio (Narration + BGM/Ambient/Beat-drop) & normalize to -14 LUFS
     bgm_source = _find_bgm_file(job, jdir, cfg)
     master_audio_wav = _mix_and_normalize_audio(
         narration_wav=narration_wav,
@@ -1017,41 +1885,87 @@ def build_tiktok_video(
         work_dir=work_dir,
         total_duration=total_duration,
         config=cfg,
+        style=style,
+        beat_drop_sec=beat_drop_sec,
     )
 
     # 4. Prepare high-res canvases & render per-scene smooth motion clips
     width = int(video_cfg.get("width", 1080))
     height = int(video_cfg.get("height", 1920))
     fps = int(video_cfg.get("fps", 30))
-    trans_dur = float(video_cfg.get("transition_duration", 0.25))
+    trans_dur = 0.18 if is_red_split else float(video_cfg.get("transition_duration", 0.25))
+    hook_text = str(job.get("hook_banner", "")).strip()
 
     clips_dir = work_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     scene_clips: list[Path] = []
     n_scenes = len(timeline_scenes)
 
-    for idx, (sc_info, img_path) in enumerate(zip(timeline_scenes, resolved_images)):
-        canvas_png = clips_dir / f"scene_{idx + 1:02d}_canvas.png"
-        _prepare_scene_canvas(img_path, canvas_png, canvas_w=1620, canvas_h=2880)
-
+    for idx, (sc_info, raw_scene, img_path) in enumerate(zip(timeline_scenes, scenes, resolved_images)):
         # Add transition overlap duration to every clip except the final clip
         clip_dur = float(sc_info["duration"]) + (trans_dur if idx < n_scenes - 1 else 0.0)
         clip_mp4 = clips_dir / f"scene_{idx + 1:02d}_motion.mp4"
-        _render_motion_scene_clip(
-            canvas_png=canvas_png,
-            output_mp4=clip_mp4,
-            duration=clip_dur,
-            motion_index=idx,
-            width=width,
-            height=height,
-            fps=fps,
-        )
+
+        if is_red_split and idx == 0:
+            split_ratio = float(style_opts["split_ratio"])
+            top_h = int(round(height * split_ratio))
+            top_h -= top_h % 2
+            top_canvas_h = int(round(1620 * top_h / width))
+            top_canvas_h -= top_canvas_h % 2
+
+            top_canvas_png = clips_dir / "scene_01_red_split_top.png"
+            _prepare_red_split_top_canvas(
+                raw_scene,
+                job_dir=jdir,
+                dst_png=top_canvas_png,
+                canvas_w=1620,
+                canvas_h=top_canvas_h,
+            )
+            panel_overlay_png = work_dir / "red_split_panel.png"
+            create_red_split_panel_overlay(
+                hook_text=hook_text or str(job.get("product_name", "")),
+                output_png=panel_overlay_png,
+                style_options=style_opts,
+                config=cfg,
+            )
+            _render_red_split_scene1_clip(
+                top_canvas_png=top_canvas_png,
+                panel_overlay_png=panel_overlay_png,
+                output_mp4=clip_mp4,
+                duration=clip_dur,
+                top_h=top_h,
+                width=width,
+                height=height,
+                fps=fps,
+            )
+        else:
+            assert img_path is not None
+            canvas_png = clips_dir / f"scene_{idx + 1:02d}_canvas.png"
+            _prepare_scene_canvas(img_path, canvas_png, canvas_w=1620, canvas_h=2880)
+
+            label_overlay: Path | None = None
+            label_text = str(raw_scene.get("label", "")).strip()
+            if is_red_split and label_text:
+                label_overlay = clips_dir / f"scene_{idx + 1:02d}_label.png"
+                create_variant_label_overlay(label_text, label_overlay, config=cfg)
+
+            motion_idx = (idx - 1) if is_red_split else idx
+            _render_motion_scene_clip(
+                canvas_png=canvas_png,
+                output_mp4=clip_mp4,
+                duration=clip_dur,
+                motion_index=motion_idx,
+                width=width,
+                height=height,
+                fps=fps,
+                overlay_png=label_overlay,
+            )
         scene_clips.append(clip_mp4)
 
-    # 5. Create Pillow overlays (5s Hook Banner + Bottom-Left CTA Yellow Cart Pointer) & Cover
-    hook_text = str(job.get("hook_banner", "")).strip()
+    # 5. Create Pillow overlays (Hook Banner for standard + Bottom-Left CTA Yellow Cart Pointer) & Cover
     hook_png = work_dir / "hook_overlay.png"
-    create_hook_banner_overlay(hook_text, hook_png, config=cfg)
+    if not is_red_split:
+        create_hook_banner_overlay(hook_text, hook_png, config=cfg)
 
     cta_scenes = [sc for sc in timeline_scenes if sc.get("cta_arrow")]
     cta_text = ""
@@ -1060,31 +1974,52 @@ def build_tiktok_video(
             cta_text = str(sc["cta_text"]).strip()
             break
     if not cta_text:
-        cta_text = str(job.get("cta_text", "BẤM GIỎ HÀNG GÓC TRÁI")).strip()
+        default_cta = "Bấm giỏ hàng góc trái chọn màu" if is_red_split else "BẤM GIỎ HÀNG GÓC TRÁI"
+        cta_text = str(job.get("cta_text", default_cta)).strip()
     cta_png = work_dir / "cta_overlay.png"
-    create_cta_cart_overlay(cta_text, cta_png, config=cfg)
+    if is_red_split:
+        create_cta_cart_overlay(cta_text, cta_png, config=cfg, pill_x=64, pill_y=1390)
+    else:
+        create_cta_cart_overlay(cta_text, cta_png, config=cfg)
 
     cover_png = jdir / "cover.png"
-    create_cover_thumbnail(
-        scene1_image_path=resolved_images[0],
-        hook_text=hook_text or str(job.get("product_name", "")),
-        product_name=str(job.get("product_name", "")),
-        output_png=cover_png,
-        config=cfg,
-    )
+    if is_red_split:
+        create_red_split_cover_thumbnail(
+            scene=scenes[0],
+            job_dir=jdir,
+            hook_text=hook_text or str(job.get("product_name", "")),
+            output_png=cover_png,
+            style_options=style_opts,
+            config=cfg,
+        )
+    else:
+        assert resolved_images[0] is not None
+        create_cover_thumbnail(
+            scene1_image_path=resolved_images[0],
+            hook_text=hook_text or str(job.get("product_name", "")),
+            product_name=str(job.get("product_name", "")),
+            output_png=cover_png,
+            config=cfg,
+        )
 
-    # 6. Composite xfade chain + Hook Banner (0..5s) + CTA Bounce Badge + Safe Zone ASS Subtitles
+    # 6. Composite xfade chain + Hook Banner (standard only) + CTA Bounce Badge + Safe Zone ASS Subtitles
     final_mp4 = jdir / "final.mp4"
     input_args: list[str] = []
     for clip in scene_clips:
         input_args.extend(["-i", str(clip.resolve())])
 
-    hook_idx = len(scene_clips)
-    cta_idx = hook_idx + 1
-    audio_idx = cta_idx + 1
+    next_idx = len(scene_clips)
+    hook_idx: int | None = None
+    if not is_red_split:
+        hook_idx = next_idx
+        input_args.extend(["-loop", "1", "-t", f"{total_duration:.3f}", "-i", str(hook_png.resolve())])
+        next_idx += 1
 
-    input_args.extend(["-loop", "1", "-t", f"{total_duration:.3f}", "-i", str(hook_png.resolve())])
+    cta_idx = next_idx
     input_args.extend(["-loop", "1", "-t", f"{total_duration:.3f}", "-i", str(cta_png.resolve())])
+    next_idx += 1
+
+    audio_idx = next_idx
     input_args.extend(["-i", str(master_audio_wav.resolve())])
 
     filter_parts: list[str] = []
@@ -1108,9 +2043,9 @@ def build_tiktok_video(
             )
             current_v = out_label
 
-    # Overlay 5-second Hook Banner during Scene 1
+    # Overlay 5-second Hook Banner during Scene 1 (standard style only; red_split renders it in the red panel)
     hook_end = min(float(video_cfg.get("hook_duration", 5.0)), float(timeline_scenes[0]["end"]))
-    if hook_text and hook_end > 0.2:
+    if not is_red_split and hook_idx is not None and hook_text and hook_end > 0.2:
         fade_out_st = max(0.2, hook_end - 0.25)
         filter_parts.append(
             f"[{hook_idx}:v]format=rgba,fade=t=in:st=0:d=0.18:alpha=1,"
@@ -1132,8 +2067,12 @@ def build_tiktok_video(
         )
         current_v = "vcta"
 
-    # Burn UTF-8 ASS subtitles (run with cwd=work_dir so Windows path escaping is 100% clean)
-    filter_parts.append(f"[{current_v}]ass=subtitles.ass,format=yuv420p[vout]")
+    # Burn UTF-8 ASS subtitles when cues are present (run with cwd=work_dir so Windows path escaping is clean)
+    has_subtitles = int(timeline.get("cue_count", 0)) > 0
+    if is_red_split and not has_subtitles:
+        filter_parts.append(f"[{current_v}]format=yuv420p[vout]")
+    else:
+        filter_parts.append(f"[{current_v}]ass=subtitles.ass,format=yuv420p[vout]")
 
     filter_complex = ";".join(filter_parts)
 

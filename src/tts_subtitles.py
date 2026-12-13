@@ -18,6 +18,7 @@ import asyncio
 import re
 import subprocess
 import unicodedata
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -611,6 +612,22 @@ def _pad_audio_to_wav(
     _run_subprocess(cmd, f"pad scene audio {input_mp3.name}")
 
 
+def _generate_silence_wav(
+    output_wav: Path,
+    duration: float,
+    sample_rate: int = 48000,
+) -> Path:
+    """Write a clean 48kHz stereo 16-bit PCM silence WAV of exact duration."""
+    n_samples = max(1, int(round(duration * sample_rate)))
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(output_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00" * (n_samples * 4))
+    return output_wav
+
+
 def _concat_wavs(wav_paths: list[Path], output_wav: Path, sample_rate: int = 48000) -> None:
     """Concatenate per-scene WAV files seamlessly via FFmpeg concat demuxer."""
     list_file = output_wav.parent / "concat_audio.txt"
@@ -659,8 +676,13 @@ def synthesize_job_narration(
     pitch = str(job.get("voice_pitch") or tts_cfg.get("voice_pitch", "+0Hz"))
     volume = str(job.get("voice_volume") or tts_cfg.get("voice_volume", "+0%"))
     sample_rate = int(video_cfg.get("audio_sample_rate", 48000))
+    fps = int(video_cfg.get("fps", 30))
     max_chars_per_line = int(sub_cfg.get("max_chars_per_line", 24))
     max_lines = int(sub_cfg.get("max_lines", 2))
+
+    style = str(job.get("style") or "standard").strip().lower()
+    style_opts = job.get("style_options") if isinstance(job.get("style_options"), dict) else {}
+    hide_subtitles_in_red_split = bool(style_opts.get("hide_subtitles_in_red_split", True))
 
     scenes = job.get("scenes") or []
     if not scenes:
@@ -684,51 +706,71 @@ def synthesize_job_narration(
         raw_mp3 = audio_dir / f"scene_{idx + 1:02d}_raw.mp3"
         padded_wav = audio_dir / f"scene_{idx + 1:02d}_padded.wav"
 
-        synth = synthesize_scene_tts(
-            text=narration,
-            output_mp3=raw_mp3,
-            voice=voice,
-            rate=rate,
-            pitch=pitch,
-            volume=volume,
-            prefer_engine=preferred_engine,
-        )
-        used_engine = str(synth["tts_engine"])
-        engines_used.append(used_engine)
-        if synth.get("fallback_reason") and not fallback_reason:
-            fallback_reason = str(synth["fallback_reason"])
-        # Avoid repeating blocked edge-tts timeouts on subsequent scenes in the same job
-        if used_engine == "gtts" and preferred_engine == "edge-tts":
-            preferred_engine = "gtts"
+        if not narration:
+            raw_dur = scene.get("duration_sec")
+            if raw_dur is None and style == "red_split_beatdrop" and idx > 0:
+                raw_dur = 2.2
+            if raw_dur is None or float(raw_dur) <= 0:
+                raise ValueError(
+                    f"Scene {idx + 1} has empty narration without a positive 'duration_sec'."
+                )
+            scene_dur = round(round(float(raw_dur) * fps) / fps, 3)
+            _generate_silence_wav(padded_wav, scene_dur, sample_rate=sample_rate)
+            padded_wavs.append(padded_wav)
+            used_engine = "silence"
+            speech_start = cursor
+            speech_dur = 0.0
+            boundary_count = 0
+            scene_cues: list[dict[str, Any]] = []
+        else:
+            synth = synthesize_scene_tts(
+                text=narration,
+                output_mp3=raw_mp3,
+                voice=voice,
+                rate=rate,
+                pitch=pitch,
+                volume=volume,
+                prefer_engine=preferred_engine,
+            )
+            used_engine = str(synth["tts_engine"])
+            engines_used.append(used_engine)
+            if synth.get("fallback_reason") and not fallback_reason:
+                fallback_reason = str(synth["fallback_reason"])
+            # Avoid repeating blocked edge-tts timeouts on subsequent scenes in the same job
+            if used_engine == "gtts" and preferred_engine == "edge-tts":
+                preferred_engine = "gtts"
 
-        speech_dur = float(synth["duration"])
+            speech_dur = float(synth["duration"])
 
-        pad_before = 0.12 if idx == 0 else 0.18
-        pad_after = 0.35 if idx < len(scenes) - 1 else 0.45
-        min_scene_dur = float(scene.get("min_duration", 2.0))
-        scene_dur = max(min_scene_dur, pad_before + speech_dur + pad_after)
-        fps = int(video_cfg.get("fps", 30))
-        scene_dur = round(round(scene_dur * fps) / fps, 3)
+            pad_before = 0.12 if idx == 0 else 0.18
+            pad_after = 0.35 if idx < len(scenes) - 1 else 0.45
+            min_scene_dur = float(scene.get("duration_sec") or scene.get("min_duration", 2.0))
+            scene_dur = max(min_scene_dur, pad_before + speech_dur + pad_after)
+            scene_dur = round(round(scene_dur * fps) / fps, 3)
 
-        _pad_audio_to_wav(raw_mp3, padded_wav, pad_before, scene_dur, sample_rate=sample_rate)
-        padded_wavs.append(padded_wav)
+            _pad_audio_to_wav(raw_mp3, padded_wav, pad_before, scene_dur, sample_rate=sample_rate)
+            padded_wavs.append(padded_wav)
 
-        speech_start = cursor + pad_before
-        scene_cues = build_scene_cue_events(
-            narration=narration,
-            boundaries=synth["boundaries"],
-            speech_start=speech_start,
-            speech_duration=speech_dur,
-            max_chars_per_line=max_chars_per_line,
-            max_lines=max_lines,
-        )
-        all_cues.extend(scene_cues)
+            speech_start = cursor + pad_before
+            boundary_count = len(synth["boundaries"])
+            scene_cues = build_scene_cue_events(
+                narration=narration,
+                boundaries=synth["boundaries"],
+                speech_start=speech_start,
+                speech_duration=speech_dur,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+            )
+            if not (style == "red_split_beatdrop" and hide_subtitles_in_red_split and idx == 0):
+                all_cues.extend(scene_cues)
 
         timeline_scenes.append(
             {
                 "index": idx,
                 "scene_id": scene.get("id", f"scene_{idx + 1}"),
-                "image": scene.get("image", ""),
+                "image": scene.get("image") or scene.get("image_path") or "",
+                "split_images": scene.get("split_images"),
+                "label": unicodedata.normalize("NFC", str(scene.get("label", ""))).strip(),
                 "narration": narration,
                 "cta_arrow": bool(scene.get("cta_arrow", False)),
                 "cta_text": scene.get("cta_text", ""),
@@ -738,7 +780,7 @@ def synthesize_job_narration(
                 "duration": scene_dur,
                 "speech_start": round(speech_start, 3),
                 "speech_duration": round(speech_dur, 3),
-                "boundary_count": len(synth["boundaries"]),
+                "boundary_count": boundary_count,
                 "cue_count": len(scene_cues),
             }
         )
@@ -750,10 +792,22 @@ def synthesize_job_narration(
     ass_path = work / "subtitles.ass"
     generate_ass_subtitles(all_cues, ass_path, config=cfg)
 
-    active_engine = "gtts" if "gtts" in engines_used and "edge-tts" not in engines_used else (
-        "edge-tts" if all(e == "edge-tts" for e in engines_used) else "gtts"
+    voiced_engines = [e for e in engines_used if e != "silence"]
+    if not voiced_engines:
+        active_engine = "none"
+    elif all(e == "edge-tts" for e in voiced_engines):
+        active_engine = "edge-tts"
+    else:
+        active_engine = "gtts"
+
+    beat_drop_sec = (
+        round(float(timeline_scenes[0]["end"]), 3)
+        if style == "red_split_beatdrop" and len(timeline_scenes) >= 2
+        else None
     )
     timeline = {
+        "style": style,
+        "beat_drop_sec": beat_drop_sec,
         "tts_engine": active_engine,
         "tts_fallback_reason": fallback_reason,
         "voice": voice,

@@ -260,6 +260,8 @@ def check_job_policy(
     warnings: list[dict[str, Any]] = []
 
     category = _normalize(str(job.get("category", "general"))).strip().lower()
+    style = _normalize(str(job.get("style") or "standard")).strip().lower()
+    is_red_split = style == "red_split_beatdrop"
     if strict is None:
         strict_mode = bool(job.get("strict_mode", False)) or (category in STRICT_CATEGORIES)
     else:
@@ -324,23 +326,27 @@ def check_job_policy(
         narration = _normalize(str(scene.get("narration", "")))
         field = f"scenes[{idx}].narration"
         if not narration.strip():
-            errors.append(
-                {
-                    "code": "EMPTY_NARRATION",
-                    "field": field,
-                    "match": "",
-                    "message": f"Scene {idx + 1} không có lời thoại (narration).",
-                }
-            )
-            continue
-        _scan_text_field(field, narration, strict_mode, errors, warnings)
-        wc = count_words(narration)
-        total_words += wc
-        if idx == 0:
-            hook_word_count = wc
+            # In red_split_beatdrop, Scenes 2..N may be silent beat-drop visual cuts
+            if is_red_split and idx > 0:
+                pass
+            else:
+                errors.append(
+                    {
+                        "code": "EMPTY_NARRATION",
+                        "field": field,
+                        "match": "",
+                        "message": f"Scene {idx + 1} không có lời thoại (narration).",
+                    }
+                )
+        else:
+            _scan_text_field(field, narration, strict_mode, errors, warnings)
+            wc = count_words(narration)
+            total_words += wc
+            if idx == 0:
+                hook_word_count = wc
 
-        # Optional on-screen text fields
-        for extra_key in ("cta_text", "overlay_text", "subtitle_override"):
+        # Optional on-screen text fields (always scanned even on silent visual scenes)
+        for extra_key in ("cta_text", "overlay_text", "subtitle_override", "label"):
             if scene.get(extra_key):
                 _scan_text_field(
                     f"scenes[{idx}].{extra_key}",
@@ -350,29 +356,41 @@ def check_job_policy(
                     warnings,
                 )
 
-    # Hook word count target <= 22 words for 5s hook
-    hook_word_limit = 22
-    if scenes and hook_word_count > hook_word_limit:
-        warnings.append(
-            {
-                "code": "HOOK_WORD_COUNT",
-                "field": "scenes[0].narration",
-                "match": str(hook_word_count),
-                "message": f"Lời thoại Scene 1 (Hook 5s) có {hook_word_count} từ (mục tiêu <= {hook_word_limit} từ để đọc gọn trong 5 giây).",
-            }
-        )
-        if hook_word_count > 32:
+    # Hook word count target
+    if is_red_split:
+        hook_word_limit = 50
+        if scenes and hook_word_count > hook_word_limit:
             errors.append(
                 {
                     "code": "HOOK_TOO_LONG",
                     "field": "scenes[0].narration",
                     "match": str(hook_word_count),
-                    "message": f"Lời thoại Hook quá dài ({hook_word_count} từ > 32 từ), không vừa khung 5 giây đầu.",
+                    "message": f"Lời thoại Scene 1 (red_split_beatdrop) quá dài ({hook_word_count} từ > {hook_word_limit} từ).",
                 }
             )
+    else:
+        hook_word_limit = 22
+        if scenes and hook_word_count > hook_word_limit:
+            warnings.append(
+                {
+                    "code": "HOOK_WORD_COUNT",
+                    "field": "scenes[0].narration",
+                    "match": str(hook_word_count),
+                    "message": f"Lời thoại Scene 1 (Hook 5s) có {hook_word_count} từ (mục tiêu <= {hook_word_limit} từ để đọc gọn trong 5 giây).",
+                }
+            )
+            if hook_word_count > 32:
+                errors.append(
+                    {
+                        "code": "HOOK_TOO_LONG",
+                        "field": "scenes[0].narration",
+                        "match": str(hook_word_count),
+                        "message": f"Lời thoại Hook quá dài ({hook_word_count} từ > 32 từ), không vừa khung 5 giây đầu.",
+                    }
+                )
 
     hook_banner_wc = count_words(hook_banner)
-    if hook_banner_wc > 14:
+    if hook_banner_wc > (18 if is_red_split else 14):
         warnings.append(
             {
                 "code": "HOOK_BANNER_LONG",
@@ -382,43 +400,64 @@ def check_job_policy(
             }
         )
 
-    # Total word count check (15-60s Vietnamese narration at +10% ~ 45-195 words)
-    if total_words < 25:
-        errors.append(
-            {
-                "code": "TOTAL_WORDS_TOO_SHORT",
-                "field": "scenes",
-                "match": str(total_words),
-                "message": f"Tổng số từ lời thoại quá ít ({total_words} từ), video dễ dưới 15 giây.",
-            }
-        )
-    elif total_words < 45:
-        warnings.append(
-            {
-                "code": "TOTAL_WORDS_SHORT",
-                "field": "scenes",
-                "match": str(total_words),
-                "message": f"Tổng số từ lời thoại hơi ngắn ({total_words} từ; khuyến nghị 55–165 từ cho video 20–50s).",
-            }
-        )
-    elif total_words > 220:
-        errors.append(
-            {
-                "code": "TOTAL_WORDS_TOO_LONG",
-                "field": "scenes",
-                "match": str(total_words),
-                "message": f"Tổng số từ lời thoại quá dài ({total_words} từ), dễ vượt quá 60 giây.",
-            }
-        )
-    elif total_words > 175:
-        warnings.append(
-            {
-                "code": "TOTAL_WORDS_LONG",
-                "field": "scenes",
-                "match": str(total_words),
-                "message": f"Tổng số từ lời thoại khá dài ({total_words} từ; khuyến nghị <= 175 từ).",
-            }
-        )
+    # Total word count check
+    if is_red_split:
+        if total_words < 5:
+            errors.append(
+                {
+                    "code": "TOTAL_WORDS_TOO_SHORT",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại quá ít ({total_words} từ) cho mở đầu hook.",
+                }
+            )
+        elif total_words > 220:
+            errors.append(
+                {
+                    "code": "TOTAL_WORDS_TOO_LONG",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại quá dài ({total_words} từ), dễ vượt quá 60 giây.",
+                }
+            )
+    else:
+        # 15-60s Vietnamese narration at +10% ~ 45-195 words
+        if total_words < 25:
+            errors.append(
+                {
+                    "code": "TOTAL_WORDS_TOO_SHORT",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại quá ít ({total_words} từ), video dễ dưới 15 giây.",
+                }
+            )
+        elif total_words < 45:
+            warnings.append(
+                {
+                    "code": "TOTAL_WORDS_SHORT",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại hơi ngắn ({total_words} từ; khuyến nghị 55–165 từ cho video 20–50s).",
+                }
+            )
+        elif total_words > 220:
+            errors.append(
+                {
+                    "code": "TOTAL_WORDS_TOO_LONG",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại quá dài ({total_words} từ), dễ vượt quá 60 giây.",
+                }
+            )
+        elif total_words > 175:
+            warnings.append(
+                {
+                    "code": "TOTAL_WORDS_LONG",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại khá dài ({total_words} từ; khuyến nghị <= 175 từ).",
+                }
+            )
 
     # Hashtag count check
     hashtag_count = len(hashtags)
@@ -476,6 +515,7 @@ def check_job_policy(
         "status": status,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "job_id": job.get("job_id", ""),
+        "style": style,
         "category": category or "general",
         "strict_mode": strict_mode,
         "summary": {

@@ -41,7 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hook_duration": 5.0,
         "bgm_volume_db": -22.0,
         "sfx_volume_db": -14.0,
-        "min_duration_sec": 15.0,
+        "min_duration_sec": 12.0,
         "max_duration_sec": 60.0,
     },
     "safe_zone": {
