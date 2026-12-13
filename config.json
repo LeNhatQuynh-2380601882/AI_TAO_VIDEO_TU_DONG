@@ -1,0 +1,65 @@
+{
+  "timezone": "Asia/Ho_Chi_Minh",
+  "golden_hours": [
+    "11:30",
+    "19:30"
+  ],
+  "min_lead_minutes": 10,
+  "tts": {
+    "default_voice": "vi-VN-HoaiMyNeural",
+    "voice_rate": "+10%",
+    "voice_pitch": "+0Hz",
+    "voice_volume": "+0%"
+  },
+  "video": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "video_codec": "libx264",
+    "pixel_format": "yuv420p",
+    "crf": 20,
+    "preset": "medium",
+    "audio_codec": "aac",
+    "audio_sample_rate": 48000,
+    "audio_bitrate": "192k",
+    "target_lufs": -14.0,
+    "target_lra": 11.0,
+    "target_tp": -1.5,
+    "transition_duration": 0.25,
+    "hook_duration": 5.0,
+    "bgm_volume_db": -22.0,
+    "sfx_volume_db": -14.0,
+    "min_duration_sec": 15.0,
+    "max_duration_sec": 60.0
+  },
+  "safe_zone": {
+    "top": 260,
+    "bottom": 480,
+    "right": 180,
+    "left": 60
+  },
+  "subtitles": {
+    "font_name": "Arial",
+    "font_size": 58,
+    "margin_l": 70,
+    "margin_r": 190,
+    "margin_v": 610,
+    "max_chars_per_line": 24,
+    "max_lines": 2
+  },
+  "fonts": {
+    "bold_paths": [
+      "C:\\Windows\\Fonts\\arialbd.ttf",
+      "C:\\Windows\\Fonts\\segoeuib.ttf"
+    ],
+    "regular_paths": [
+      "C:\\Windows\\Fonts\\arial.ttf",
+      "C:\\Windows\\Fonts\\segoeui.ttf"
+    ]
+  },
+  "paths": {
+    "jobs_dir": "jobs",
+    "bgm_dir": "assets/bgm",
+    "queue_file": "queue.json"
+  }
+}
