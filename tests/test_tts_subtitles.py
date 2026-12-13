@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from src.config import load_config
 from src.tts_subtitles import (
+    _apply_vocal_polish_ffmpeg,
     build_scene_cue_events,
+    build_vocal_polish_filter_chain,
+    clamp_audio_duration,
+    compute_phrase_prosody,
     format_ass_timestamp,
     generate_ass_subtitles,
     parse_rate_to_atempo,
+    probe_audio_duration,
+    split_expressive_phrases,
     split_vietnamese_phrases,
+    synthesize_job_narration,
     synthesize_scene_tts,
 )
 
@@ -176,4 +187,263 @@ def test_synthesize_scene_tts_falls_back_to_gtts_on_edge_1006(tmp_path: Path) ->
     assert res["boundaries"] == []
     assert "1006" in (res["fallback_reason"] or "")
     assert out_mp3.exists()
+
+
+def _make_tone_mp3(path: Path, duration_sec: float, freq_hz: float = 340.0) -> Path:
+    """Create a real playable MP3 via FFmpeg without network calls."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency={freq_hz}:duration={duration_sec:.2f}",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "128k",
+        str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return path
+
+
+def test_config_tts_energetic_defaults() -> None:
+    cfg = load_config()
+    tts = cfg["tts"]
+    assert tts["voice_rate"] == "+24%"
+    assert tts["voice_pitch"] == "+5Hz"
+    assert tts["gtts_tempo"] == pytest.approx(1.28)
+    assert tts["hook_max_duration_sec"] == pytest.approx(9.5)
+    assert tts["trim_silence"] is True
+    assert tts["vocal_presence_eq"] is True
+
+
+def test_split_expressive_phrases_splits_on_punctuation_and_em_dash() -> None:
+    text = (
+        "Tìm được chiếc quần ưng ý đã khó — mặc lên hợp dáng lại càng khó hơn! "
+        "Bạn có tin mẫu jeans ống suông này hack chân cực đỉnh không? "
+        "Cùng xem ngay bốn phối màu hot nhất nhé."
+    )
+    phrases = split_expressive_phrases(text)
+    assert len(phrases) == 4
+    assert phrases[0] == "Tìm được chiếc quần ưng ý đã khó"
+    assert phrases[1] == "mặc lên hợp dáng lại càng khó hơn!"
+    assert phrases[2].endswith("?")
+    assert phrases[3].endswith(".")
+
+
+def test_compute_phrase_prosody_expressive_variation() -> None:
+    q = compute_phrase_prosody("Bạn có tin không?", base_rate="+24%", base_pitch="+5Hz", phrase_index=0, total_phrases=3)
+    assert q["tone"] == "question"
+    assert q["pitch"] == "+7Hz"
+    assert q["rate"] == "+26%"
+
+    exc = compute_phrase_prosody("Hack chân cực đỉnh!", base_rate="+24%", base_pitch="+5Hz", phrase_index=1, total_phrases=3)
+    assert exc["tone"] == "exclamation"
+    assert exc["pitch"] == "+7Hz"
+    assert exc["rate"] == "+27%"
+
+    lead = compute_phrase_prosody("Tìm quần ưng ý đã khó.", base_rate="+24%", base_pitch="+5Hz", phrase_index=0, total_phrases=3)
+    assert lead["tone"] == "hook_lead"
+    assert lead["pitch"] == "+6Hz"
+    assert lead["rate"] == "+25%"
+
+    closing = compute_phrase_prosody("Xem ngay giỏ hàng nhé.", base_rate="+24%", base_pitch="+5Hz", phrase_index=2, total_phrases=3)
+    assert closing["tone"] == "closing"
+    assert closing["pitch"] == "+5Hz"
+    assert closing["rate"] == "+25%"
+
+
+def test_build_vocal_polish_filter_chain_gtts_and_edge() -> None:
+    gtts_af = build_vocal_polish_filter_chain(
+        is_gtts=True,
+        gtts_tempo=1.28,
+        trim_silence=True,
+        vocal_presence_eq=True,
+        sample_rate=48000,
+    )
+    assert "aresample=48000" in gtts_af
+    assert "asetrate=49920" in gtts_af
+    assert "atempo=0.961538" in gtts_af
+    assert "atempo=1.2800" in gtts_af
+    assert "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-40dB:stop_periods=-1:stop_duration=0.12:stop_threshold=-40dB" in gtts_af
+    assert "highpass=f=95" in gtts_af
+    assert "equalizer=f=3200:t=q:w=1.2:g=3.0" in gtts_af
+    assert "acompressor=threshold=-18dB:ratio=3:attack=5:release=60" in gtts_af
+
+    edge_af = build_vocal_polish_filter_chain(
+        is_gtts=False,
+        trim_silence=True,
+        vocal_presence_eq=True,
+        sample_rate=48000,
+    )
+    assert "asetrate=" not in edge_af
+    assert "atempo=" not in edge_af
+    assert "silenceremove=" in edge_af
+    assert "equalizer=f=3200:t=q:w=1.2:g=3.0" in edge_af
+
+
+def test_apply_vocal_polish_ffmpeg_trims_silence_and_speeds_up_gtts(tmp_path: Path) -> None:
+    # Build a synthetic clip: 0.4s silence + 1.5s tone + 0.5s silence + 1.5s tone + 0.4s silence = 4.3s
+    raw_wav = tmp_path / "raw_gtts_like.wav"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=24000:cl=mono:d=0.4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=320:sample_rate=24000:duration=1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=24000:cl=mono:d=0.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=24000:duration=1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=24000:cl=mono:d=0.4",
+        "-filter_complex",
+        "[0:a][1:a][2:a][3:a][4:a]concat=n=5:v=0:a=1[a]",
+        "-map",
+        "[a]",
+        str(raw_wav),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    raw_dur = probe_audio_duration(raw_wav)
+    assert raw_dur >= 4.2
+
+    polished_mp3 = tmp_path / "polished.mp3"
+    _apply_vocal_polish_ffmpeg(
+        raw_wav,
+        polished_mp3,
+        is_gtts=True,
+        gtts_tempo=1.28,
+        trim_silence=True,
+        vocal_presence_eq=True,
+        sample_rate=48000,
+    )
+    polished_dur = probe_audio_duration(polished_mp3)
+    # 3.0s active tone / 1.28 ~= 2.34s + <=0.12s mid pause ~= 2.46s (well below raw 4.3s)
+    assert 2.0 <= polished_dur <= 2.9, f"Unexpected polished duration: {polished_dur:.2f}s"
+
+
+def test_edge_tts_retries_alternate_voice_and_multi_phrase_prosody(tmp_path: Path) -> None:
+    out_mp3 = tmp_path / "expressive.mp3"
+    calls: list[dict[str, str]] = []
+
+    async def _fake_edge(text: str, output_mp3: Path, voice: str, rate: str, pitch: str = "+5Hz", boundary: str = "SentenceBoundary", **kwargs):
+        calls.append({"text": text, "voice": voice, "rate": rate, "pitch": pitch, "boundary": boundary})
+        if voice == "vi-VN-HoaiMyNeural":
+            raise RuntimeError("close code 1006: ConnectionClosedBeforeAudio")
+        _make_tone_mp3(output_mp3, duration_sec=0.8)
+        return [{"type": boundary, "offset": 0.0, "duration": 0.75, "text": text}]
+
+    with (
+        patch("src.tts_subtitles._synthesize_edge_tts_async", side_effect=_fake_edge),
+        patch("src.tts_subtitles.EDGE_RETRY_BACKOFF_SEC", 0.0),
+    ):
+        res = synthesize_scene_tts(
+            text="Bạn đã thử mẫu này chưa? Hack chân cực đỉnh! Xem ngay nhé.",
+            output_mp3=out_mp3,
+            voice="vi-VN-HoaiMyNeural",
+            rate="+24%",
+            pitch="+5Hz",
+        )
+
+    assert res["tts_engine"] == "edge-tts"
+    assert res["voice"] == "vi-VN-NamMinhNeural"
+    assert res["phrase_count"] == 3
+    assert out_mp3.exists()
+    # First phrase tried HoaiMy twice, then switched and locked to NamMinh for all 3 phrases
+    assert [c["voice"] for c in calls[:2]] == ["vi-VN-HoaiMyNeural", "vi-VN-HoaiMyNeural"]
+    nam_calls = [c for c in calls if c["voice"] == "vi-VN-NamMinhNeural"]
+    assert len(nam_calls) == 3
+    assert all(c["boundary"] == "SentenceBoundary" for c in nam_calls)
+    assert nam_calls[0]["pitch"] == "+7Hz"  # question boost
+    assert nam_calls[1]["pitch"] == "+7Hz"  # exclamation boost
+    assert nam_calls[2]["pitch"] == "+5Hz"  # closing statement
+    # Boundaries should be shifted cumulatively across the 3 phrases
+    assert len(res["boundaries"]) == 3
+    assert res["boundaries"][1]["offset"] > res["boundaries"][0]["offset"]
+    assert res["boundaries"][2]["offset"] > res["boundaries"][1]["offset"]
+
+
+def test_clamp_audio_duration_clamps_long_hook_and_respects_cap(tmp_path: Path) -> None:
+    # 11.2s hook should clamp cleanly <= 9.5s with gentle tempo <= 1.35
+    long_mp3 = _make_tone_mp3(tmp_path / "hook_long.mp3", duration_sec=11.2)
+    new_dur, tempo = clamp_audio_duration(long_mp3, max_duration_sec=9.5, max_atempo=1.35)
+    assert new_dur <= 9.5
+    assert 6.0 <= new_dur <= 9.4
+    assert 1.15 <= tempo <= 1.35
+
+    # 7.4s hook already within cap should not be modified
+    ok_mp3 = _make_tone_mp3(tmp_path / "hook_ok.mp3", duration_sec=7.4)
+    same_dur, same_tempo = clamp_audio_duration(ok_mp3, max_duration_sec=9.5, max_atempo=1.35)
+    assert same_tempo == 1.0
+    assert abs(same_dur - 7.4) < 0.15
+
+    # 15.0s hook must respect the 1.35x atempo ceiling
+    huge_mp3 = _make_tone_mp3(tmp_path / "hook_huge.mp3", duration_sec=15.0)
+    capped_dur, capped_tempo = clamp_audio_duration(huge_mp3, max_duration_sec=9.5, max_atempo=1.35)
+    assert capped_tempo == pytest.approx(1.35)
+    assert 10.5 <= capped_dur <= 11.6
+
+
+def test_red_split_scene1_hook_duration_clamped_in_job_narration(tmp_path: Path) -> None:
+    job = {
+        "job_id": "test_clamp_hook",
+        "style": "red_split_beatdrop",
+        "scenes": [
+            {
+                "id": "scene_01",
+                "split_images": ["a.png", "b.png"],
+                "narration": "Câu hook mở đầu siêu dài thử nghiệm tự động nén thời lượng xuống dưới chín phẩy năm giây trước khi thả beat cực cháy nhé!",
+            },
+            {
+                "id": "scene_02",
+                "image": "c.png",
+                "narration": "",
+                "duration_sec": 2.2,
+                "label": "Wash Xanh Sky",
+            },
+        ],
+    }
+
+    def _fake_long_tts(text: str, output_mp3: Path | str, **kwargs) -> dict:
+        mp3 = _make_tone_mp3(Path(output_mp3), duration_sec=11.4)
+        return {
+            "audio_path": str(mp3),
+            "duration": probe_audio_duration(mp3),
+            "boundaries": [{"type": "SentenceBoundary", "offset": 0.0, "duration": 11.2, "text": text}],
+            "text": text,
+            "tts_engine": "gtts",
+            "fallback_reason": "simulated",
+        }
+
+    with patch("src.tts_subtitles.synthesize_scene_tts", side_effect=_fake_long_tts):
+        tl = synthesize_job_narration(job, work_dir=tmp_path / "work")
+
+    s1 = tl["scenes"][0]
+    assert s1["hook_clamped"] is True
+    assert 1.15 <= s1["hook_clamp_tempo"] <= 1.35
+    assert s1["speech_duration"] <= 9.5
+    assert 5.0 <= tl["beat_drop_sec"] <= 10.0
+
 

@@ -1,10 +1,22 @@
 """Per-scene Vietnamese TTS synthesis (edge-tts primary + gTTS fallback) and Safe Zone ASS subtitles.
 
 Features:
-- Primary: synthesizes each scene's narration individually via edge-tts
-  (default vi-VN-HoaiMyNeural, +10%) with short timeouts so websocket errors never hang.
-- Automatic fallback: if edge-tts fails (e.g., close code 1006 / Sec-MS-GEC / rate-limit),
-  automatically falls back to gTTS (lang="vi") + FFmpeg atempo (e.g., 1.10 for +10%).
+- Primary: synthesizes each scene's narration via edge-tts (default vi-VN-HoaiMyNeural,
+  +24% rate, +5Hz pitch) with SentenceBoundary, clean fast retries (up to 2 attempts/voice,
+  0.5s backoff, connect_timeout=8, receive_timeout=20), and automatic alternate voice
+  fallback (vi-VN-NamMinhNeural) before falling back to gTTS.
+- Phrase-level expressive intonation ("nhấn nhá"): splits narration on natural sentence/clause
+  boundaries (`.`, `!`, `?`, `—`) and synthesizes each phrase with lively prosody variation
+  (brighter +2Hz pitch & crisp pace on questions/exclamations) separated by crisp 0.07s
+  micro-pauses.
+- Unified vocal polish FFmpeg chain applied to BOTH edge-tts and gTTS audio:
+  * gTTS fallback: energetic tempo (`atempo=1.28` default) + subtle +4% pitch lift
+    (`aresample=48000,asetrate=49920,aresample=48000,atempo=1/1.04`).
+  * Tight silence trimming (leading/trailing dead air & long mid-sentence pauses > 0.12s).
+  * Crisp TikTok vocal presence EQ (`highpass=f=95`, 3.2kHz presence boost, light compression).
+- Hook duration clamping for `red_split_beatdrop` Scene 1: if Scene 1 narration exceeds
+  `hook_max_duration_sec` (default 9.5s), applies a gentle additional `atempo` (capped at
+  1.35x) so the beat drops cleanly within the 5-10 second TikTok curiosity window.
 - Records active tts_engine ("edge-tts" or "gtts") in timeline.json.
 - Measures exact audio duration per scene via ffprobe and pads/concatenates cleanly to 48kHz WAV.
 - Generates UTF-8 BOM .ass subtitles strictly inside the TikTok Safe Zone
@@ -16,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 import subprocess
 import unicodedata
 import wave
@@ -31,6 +44,21 @@ from src.config import load_config, write_json_atomic
 TICKS_PER_SECOND = 10_000_000.0
 
 SAFE_FONT_NAMES = ("Arial", "Segoe UI")
+
+DEFAULT_VOICE = "vi-VN-HoaiMyNeural"
+DEFAULT_VOICE_RATE = "+24%"
+DEFAULT_VOICE_PITCH = "+5Hz"
+DEFAULT_VOICE_VOLUME = "+0%"
+DEFAULT_GTTS_TEMPO = 1.28
+DEFAULT_GTTS_PITCH_FACTOR = 1.04
+DEFAULT_HOOK_MAX_DURATION_SEC = 9.5
+HOOK_CLAMP_MAX_ATEMPO = 1.35
+PHRASE_MICRO_PAUSE_SEC = 0.07
+EDGE_CONNECT_TIMEOUT_SEC = 8
+EDGE_RECEIVE_TIMEOUT_SEC = 20
+EDGE_MAX_ATTEMPTS_PER_VOICE = 2
+EDGE_RETRY_BACKOFF_SEC = 0.5
+EDGE_VI_ALTERNATE_VOICES = ("vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural")
 
 
 def _run_subprocess(cmd: list[str], error_context: str) -> subprocess.CompletedProcess[str]:
@@ -77,17 +105,285 @@ def parse_rate_to_atempo(rate: str | None) -> float:
     return round(max(0.5, min(2.0, factor)), 3)
 
 
+def _parse_signed_int(value: str | None, suffix: str, default: int = 0) -> int:
+    """Parse signed integer prosody strings like '+24%' or '+5Hz'."""
+    if not value:
+        return default
+    pattern = rf"\s*([+-]?\d+(?:\.\d+)?)\s*{re.escape(suffix)}\s*"
+    m = re.fullmatch(pattern, str(value), flags=re.IGNORECASE)
+    if not m:
+        return default
+    return int(round(float(m.group(1))))
+
+
+def _build_atempo_filters(factor: float) -> list[str]:
+    """Split a tempo factor into FFmpeg-safe chained atempo filters within [0.5, 2.0]."""
+    remaining = max(0.25, min(4.0, float(factor)))
+    if abs(remaining - 1.0) <= 0.002:
+        return []
+    filters: list[str] = []
+    while remaining > 2.0:
+        filters.append("atempo=2.000")
+        remaining /= 2.0
+    while remaining < 0.5:
+        filters.append("atempo=0.500")
+        remaining /= 0.5
+    if abs(remaining - 1.0) > 0.002:
+        filters.append(f"atempo={remaining:.4f}")
+    return filters
+
+
+def split_expressive_phrases(text: str) -> list[str]:
+    """Split Vietnamese narration into natural short sentences/clauses on `.`, `!`, `?`, `—`."""
+    norm = unicodedata.normalize("NFC", text or "").strip()
+    if not norm:
+        return []
+
+    raw_parts = re.split(r"(?<=[.!?])\s+|\s*—\s*", norm)
+    phrases: list[str] = []
+    for part in raw_parts:
+        cleaned = re.sub(r"\s+", " ", part).strip()
+        if not cleaned or not re.search(r"[0-9A-Za-zÀ-ỹà-ỹ]", cleaned):
+            continue
+        # Avoid tiny non-expressive 1-word fragments without terminal punctuation
+        if (
+            phrases
+            and len(cleaned.split()) == 1
+            and not cleaned.endswith(("!", "?"))
+            and not phrases[-1].endswith((".", "!", "?"))
+        ):
+            phrases[-1] = f"{phrases[-1]} {cleaned}"
+        else:
+            phrases.append(cleaned)
+
+    return phrases or [norm]
+
+
+def compute_phrase_prosody(
+    phrase: str,
+    base_rate: str = DEFAULT_VOICE_RATE,
+    base_pitch: str = DEFAULT_VOICE_PITCH,
+    phrase_index: int = 0,
+    total_phrases: int = 1,
+) -> dict[str, str]:
+    """Compute lively phrase-level prosody ('nhấn nhá') for energetic TikTok Vietnamese delivery."""
+    rate_pct = _parse_signed_int(base_rate, "%", default=24)
+    pitch_hz = _parse_signed_int(base_pitch, "Hz", default=5)
+    stripped = (phrase or "").rstrip()
+
+    if stripped.endswith("?"):
+        pitch_hz += 2
+        rate_pct += 2
+        tone = "question"
+    elif stripped.endswith("!"):
+        pitch_hz += 2
+        rate_pct += 3
+        tone = "exclamation"
+    elif phrase_index == 0 and total_phrases > 1:
+        pitch_hz += 1
+        rate_pct += 1
+        tone = "hook_lead"
+    elif phrase_index == total_phrases - 1 and total_phrases > 1:
+        rate_pct += 1
+        tone = "closing"
+    elif total_phrases > 2:
+        pitch_hz += 1 if phrase_index % 2 == 1 else -1
+        tone = "statement"
+    else:
+        tone = "neutral"
+
+    rate_pct = max(-50, min(60, rate_pct))
+    pitch_hz = max(-20, min(25, pitch_hz))
+    return {
+        "rate": f"{rate_pct:+d}%",
+        "pitch": f"{pitch_hz:+d}Hz",
+        "tone": tone,
+    }
+
+
+def build_vocal_polish_filter_chain(
+    is_gtts: bool = False,
+    gtts_tempo: float = DEFAULT_GTTS_TEMPO,
+    gtts_pitch_factor: float = DEFAULT_GTTS_PITCH_FACTOR,
+    trim_silence: bool = True,
+    vocal_presence_eq: bool = True,
+    sample_rate: int = 48000,
+) -> str:
+    """Build the unified FFmpeg vocal polish filter chain for edge-tts and gTTS audio."""
+    filters: list[str] = [f"aresample={sample_rate}"]
+
+    if is_gtts:
+        if abs(gtts_pitch_factor - 1.0) > 0.001:
+            lifted_rate = int(round(sample_rate * gtts_pitch_factor))
+            filters.append(f"asetrate={lifted_rate}")
+            filters.append(f"aresample={sample_rate}")
+            filters.append(f"atempo={1.0 / gtts_pitch_factor:.6f}")
+        filters.extend(_build_atempo_filters(gtts_tempo))
+
+    if trim_silence:
+        # Remove leading dead air and tighten long mid-sentence pauses (> 0.12s) without clipping syllables
+        filters.append(
+            "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-40dB"
+            ":stop_periods=-1:stop_duration=0.12:stop_threshold=-40dB"
+        )
+        # Cleanly remove trailing dead air
+        filters.append("areverse")
+        filters.append("silenceremove=start_periods=1:start_silence=0.03:start_threshold=-40dB")
+        filters.append("areverse")
+
+    if vocal_presence_eq:
+        filters.append("highpass=f=95")
+        filters.append("equalizer=f=3200:t=q:w=1.2:g=3.0")
+        filters.append("acompressor=threshold=-18dB:ratio=3:attack=5:release=60")
+
+    return ",".join(filters)
+
+
+def _apply_vocal_polish_ffmpeg(
+    input_audio: Path,
+    output_mp3: Path,
+    is_gtts: bool = False,
+    gtts_tempo: float = DEFAULT_GTTS_TEMPO,
+    gtts_pitch_factor: float = DEFAULT_GTTS_PITCH_FACTOR,
+    trim_silence: bool = True,
+    vocal_presence_eq: bool = True,
+    sample_rate: int = 48000,
+) -> None:
+    """Run the vocal polish FFmpeg chain on input_audio and write polished MP3 to output_mp3."""
+    output_mp3.parent.mkdir(parents=True, exist_ok=True)
+    if not is_gtts and not trim_silence and not vocal_presence_eq and input_audio.suffix.lower() == ".mp3":
+        if input_audio.resolve() != output_mp3.resolve():
+            shutil.copyfile(input_audio, output_mp3)
+        return
+
+    af = build_vocal_polish_filter_chain(
+        is_gtts=is_gtts,
+        gtts_tempo=gtts_tempo,
+        gtts_pitch_factor=gtts_pitch_factor,
+        trim_silence=trim_silence,
+        vocal_presence_eq=vocal_presence_eq,
+        sample_rate=sample_rate,
+    )
+    target = output_mp3
+    inplace = input_audio.resolve() == output_mp3.resolve()
+    if inplace:
+        target = output_mp3.with_name(f"{output_mp3.stem}_polished_tmp.mp3")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_audio),
+        "-af",
+        af,
+        "-c:a",
+        "libmp3lame",
+        "-ar",
+        str(sample_rate),
+        "-b:a",
+        "192k",
+        str(target),
+    ]
+    _run_subprocess(cmd, f"vocal polish for {output_mp3.name}")
+
+    # Defensive guard: if silence trimming stripped an unusually quiet clip to ~0s, re-run without trim
+    if trim_silence and probe_audio_duration(target) < 0.05:
+        af_no_trim = build_vocal_polish_filter_chain(
+            is_gtts=is_gtts,
+            gtts_tempo=gtts_tempo,
+            gtts_pitch_factor=gtts_pitch_factor,
+            trim_silence=False,
+            vocal_presence_eq=vocal_presence_eq,
+            sample_rate=sample_rate,
+        )
+        cmd[cmd.index("-af") + 1] = af_no_trim
+        _run_subprocess(cmd, f"vocal polish (no-trim fallback) for {output_mp3.name}")
+
+    if inplace:
+        target.replace(output_mp3)
+
+
+def clamp_audio_duration(
+    audio_path: str | Path,
+    max_duration_sec: float = DEFAULT_HOOK_MAX_DURATION_SEC,
+    max_atempo: float = HOOK_CLAMP_MAX_ATEMPO,
+    sample_rate: int = 48000,
+) -> tuple[float, float]:
+    """If audio exceeds max_duration_sec, gently speed up via atempo (capped at max_atempo).
+
+    Returns (new_duration_sec, applied_atempo).
+    """
+    path = Path(audio_path)
+    current_dur = probe_audio_duration(path)
+    if max_duration_sec <= 0 or current_dur <= max_duration_sec:
+        return current_dur, 1.0
+
+    # Target slightly under max_duration_sec (~9.1s for 9.5s cap) for crisp beat-drop headroom
+    target_dur = max(0.5, min(max_duration_sec - 0.15, max_duration_sec * 0.96))
+    needed_tempo = current_dur / target_dur
+    applied_tempo = round(min(max_atempo, max(1.01, needed_tempo)), 4)
+
+    af = ",".join(_build_atempo_filters(applied_tempo))
+    tmp_out = path.with_name(f"{path.stem}_clamped{path.suffix}")
+    codec_args = (
+        ["-c:a", "pcm_s16le", "-ar", str(sample_rate)]
+        if path.suffix.lower() == ".wav"
+        else ["-c:a", "libmp3lame", "-ar", str(sample_rate), "-b:a", "192k"]
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(path),
+        "-af",
+        af,
+        *codec_args,
+        str(tmp_out),
+    ]
+    _run_subprocess(cmd, f"clamp hook duration ({current_dur:.2f}s -> <={max_duration_sec:.2f}s)")
+    tmp_out.replace(path)
+    new_dur = probe_audio_duration(path)
+    return new_dur, applied_tempo
+
+
+def _scale_boundaries(boundaries: list[dict[str, Any]], scale_factor: float) -> None:
+    """Rescale boundary offset/duration timestamps in place after tempo adjustment."""
+    if not boundaries or abs(scale_factor - 1.0) <= 1e-4:
+        return
+    for ev in boundaries:
+        ev["offset"] = round(float(ev.get("offset", 0.0)) * scale_factor, 4)
+        ev["duration"] = round(max(0.0, float(ev.get("duration", 0.0)) * scale_factor), 4)
+
+
+def _candidate_edge_voices(primary_voice: str) -> list[str]:
+    """Return ordered edge-tts voice candidates, adding alternate Vietnamese voice fallback."""
+    voices: list[str] = [primary_voice]
+    if primary_voice.lower().startswith("vi-"):
+        for alt in EDGE_VI_ALTERNATE_VOICES:
+            if alt not in voices:
+                voices.append(alt)
+    return voices
+
+
 async def _synthesize_edge_tts_async(
     text: str,
     output_mp3: Path,
     voice: str,
     rate: str,
-    pitch: str = "+0Hz",
-    volume: str = "+0%",
-    boundary: str = "WordBoundary",
-    timeout_sec: float = 15.0,
+    pitch: str = DEFAULT_VOICE_PITCH,
+    volume: str = DEFAULT_VOICE_VOLUME,
+    boundary: str = "SentenceBoundary",
+    connect_timeout: int = EDGE_CONNECT_TIMEOUT_SEC,
+    receive_timeout: int = EDGE_RECEIVE_TIMEOUT_SEC,
+    timeout_sec: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Run edge-tts synthesis with short timeout and capture audio + timing boundary events."""
+    """Run edge-tts synthesis with short timeouts and SentenceBoundary to avoid 1006 hangs."""
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
     communicate = edge_tts.Communicate(
         text=text,
@@ -96,9 +392,9 @@ async def _synthesize_edge_tts_async(
         volume=volume,
         pitch=pitch,
         boundary=boundary,
-        connect_timeout=8,
-        receive_timeout=int(timeout_sec),
-        max_retries=1,
+        connect_timeout=connect_timeout,
+        receive_timeout=receive_timeout,
+        max_retries=0,
         retry_delay=0.5,
     )
     boundaries: list[dict[str, Any]] = []
@@ -125,7 +421,12 @@ async def _synthesize_edge_tts_async(
                         }
                     )
 
-    await asyncio.wait_for(_collect(), timeout=timeout_sec)
+    overall_timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else float(connect_timeout + receive_timeout)
+    )
+    await asyncio.wait_for(_collect(), timeout=overall_timeout)
 
     if not audio_bytes:
         raise RuntimeError(f"edge-tts returned no audio bytes for voice={voice}")
@@ -134,55 +435,264 @@ async def _synthesize_edge_tts_async(
     return boundaries
 
 
+async def _synthesize_edge_phrase_with_retry(
+    text: str,
+    output_mp3: Path,
+    voices: list[str],
+    rate: str,
+    pitch: str,
+    volume: str,
+    boundary: str = "SentenceBoundary",
+    max_attempts_per_voice: int = EDGE_MAX_ATTEMPTS_PER_VOICE,
+    backoff_sec: float | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Try edge-tts with up to 2 fast retries per voice (0.5s backoff) across candidate voices."""
+    sleep_sec = EDGE_RETRY_BACKOFF_SEC if backoff_sec is None else backoff_sec
+    last_exc: Exception | None = None
+    for v_idx, cand_voice in enumerate(voices):
+        for attempt in range(max_attempts_per_voice):
+            try:
+                boundaries = await _synthesize_edge_tts_async(
+                    text=text,
+                    output_mp3=output_mp3,
+                    voice=cand_voice,
+                    rate=rate,
+                    pitch=pitch,
+                    volume=volume,
+                    boundary=boundary,
+                    connect_timeout=EDGE_CONNECT_TIMEOUT_SEC,
+                    receive_timeout=EDGE_RECEIVE_TIMEOUT_SEC,
+                )
+                return cand_voice, boundaries
+            except Exception as exc:
+                last_exc = exc
+                is_last = v_idx == len(voices) - 1 and attempt == max_attempts_per_voice - 1
+                if not is_last and sleep_sec > 0:
+                    await asyncio.sleep(sleep_sec)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _decode_phrase_mp3_to_wav(
+    input_mp3: Path,
+    output_wav: Path,
+    trim_edges: bool = True,
+    sample_rate: int = 48000,
+) -> float:
+    """Decode a phrase MP3 to 48kHz stereo WAV with optional light dead-air trim."""
+    base_af = f"aresample={sample_rate},aformat=sample_fmts=fltp:channel_layouts=stereo"
+    af = (
+        f"{base_af},"
+        "silenceremove=start_periods=1:start_silence=0.02:start_threshold=-42dB,"
+        "areverse,"
+        "silenceremove=start_periods=1:start_silence=0.02:start_threshold=-42dB,"
+        "areverse"
+        if trim_edges
+        else base_af
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_mp3),
+        "-af",
+        af,
+        "-c:a",
+        "pcm_s16le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "2",
+        str(output_wav),
+    ]
+    _run_subprocess(cmd, f"decode phrase {input_mp3.name} to WAV")
+    dur = probe_audio_duration(output_wav)
+    if trim_edges and dur < 0.04:
+        cmd[cmd.index("-af") + 1] = base_af
+        _run_subprocess(cmd, f"decode phrase {input_mp3.name} to WAV (no-trim)")
+        dur = probe_audio_duration(output_wav)
+    return dur
+
+
+async def _synthesize_edge_expressive_async(
+    text: str,
+    output_mp3: Path,
+    voice: str,
+    rate: str,
+    pitch: str,
+    volume: str,
+    trim_silence: bool = True,
+    vocal_presence_eq: bool = True,
+    sample_rate: int = 48000,
+    micro_pause_sec: float = PHRASE_MICRO_PAUSE_SEC,
+    max_attempts_per_voice: int = EDGE_MAX_ATTEMPTS_PER_VOICE,
+    backoff_sec: float | None = None,
+) -> tuple[str, list[dict[str, Any]], int]:
+    """Synthesize a scene with phrase-level expressive prosody, 0.07s micro-pauses, and vocal polish."""
+    phrases = split_expressive_phrases(text)
+    candidate_voices = _candidate_edge_voices(voice)
+    tmp_dir = output_mp3.parent / f".{output_mp3.stem}_edge_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if len(phrases) == 1:
+            prosody = compute_phrase_prosody(
+                phrases[0],
+                base_rate=rate,
+                base_pitch=pitch,
+                phrase_index=0,
+                total_phrases=1,
+            )
+            raw_mp3 = tmp_dir / "phrase_00.mp3"
+            used_voice, boundaries = await _synthesize_edge_phrase_with_retry(
+                text=phrases[0],
+                output_mp3=raw_mp3,
+                voices=candidate_voices,
+                rate=prosody["rate"],
+                pitch=prosody["pitch"],
+                volume=volume,
+                boundary="SentenceBoundary",
+                max_attempts_per_voice=max_attempts_per_voice,
+                backoff_sec=backoff_sec,
+            )
+            _apply_vocal_polish_ffmpeg(
+                raw_mp3,
+                output_mp3,
+                is_gtts=False,
+                trim_silence=trim_silence,
+                vocal_presence_eq=vocal_presence_eq,
+                sample_rate=sample_rate,
+            )
+            return used_voice, boundaries, 1
+
+        locked_voice: str | None = None
+        wav_parts: list[Path] = []
+        merged_boundaries: list[dict[str, Any]] = []
+        cumulative_offset = 0.0
+
+        for idx, phrase in enumerate(phrases):
+            prosody = compute_phrase_prosody(
+                phrase,
+                base_rate=rate,
+                base_pitch=pitch,
+                phrase_index=idx,
+                total_phrases=len(phrases),
+            )
+            phrase_mp3 = tmp_dir / f"phrase_{idx:02d}.mp3"
+            phrase_wav = tmp_dir / f"phrase_{idx:02d}.wav"
+            voices_for_phrase = [locked_voice] if locked_voice else candidate_voices
+
+            used_voice, p_boundaries = await _synthesize_edge_phrase_with_retry(
+                text=phrase,
+                output_mp3=phrase_mp3,
+                voices=voices_for_phrase,
+                rate=prosody["rate"],
+                pitch=prosody["pitch"],
+                volume=volume,
+                boundary="SentenceBoundary",
+                max_attempts_per_voice=max_attempts_per_voice,
+                backoff_sec=backoff_sec,
+            )
+            if locked_voice is None:
+                locked_voice = used_voice
+
+            p_dur = _decode_phrase_mp3_to_wav(
+                phrase_mp3,
+                phrase_wav,
+                trim_edges=trim_silence,
+                sample_rate=sample_rate,
+            )
+            for ev in p_boundaries:
+                merged_boundaries.append(
+                    {
+                        "type": ev["type"],
+                        "offset": round(cumulative_offset + float(ev.get("offset", 0.0)), 4),
+                        "duration": round(max(0.0, float(ev.get("duration", 0.0))), 4),
+                        "text": ev["text"],
+                    }
+                )
+            wav_parts.append(phrase_wav)
+            cumulative_offset += p_dur
+
+            if idx < len(phrases) - 1 and micro_pause_sec > 0:
+                pause_wav = tmp_dir / f"pause_{idx:02d}.wav"
+                _generate_silence_wav(pause_wav, micro_pause_sec, sample_rate=sample_rate)
+                wav_parts.append(pause_wav)
+                cumulative_offset += micro_pause_sec
+
+        merged_wav = tmp_dir / "merged.wav"
+        _concat_wavs(wav_parts, merged_wav, sample_rate=sample_rate)
+        _apply_vocal_polish_ffmpeg(
+            merged_wav,
+            output_mp3,
+            is_gtts=False,
+            trim_silence=trim_silence,
+            vocal_presence_eq=vocal_presence_eq,
+            sample_rate=sample_rate,
+        )
+        return locked_voice or voice, merged_boundaries, len(phrases)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _synthesize_gtts_fallback(
     text: str,
     output_mp3: Path,
-    rate: str = "+10%",
+    rate: str = DEFAULT_VOICE_RATE,
+    gtts_tempo: float | None = None,
+    trim_silence: bool = True,
+    vocal_presence_eq: bool = True,
+    sample_rate: int = 48000,
 ) -> None:
-    """Synthesize Vietnamese speech via gTTS (lang='vi') and apply FFmpeg atempo speed match."""
+    """Synthesize Vietnamese speech via gTTS (lang='vi') and apply tempo, pitch lift, trim & EQ polish."""
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
-    atempo = parse_rate_to_atempo(rate)
-    raw_mp3 = output_mp3.with_name(f"{output_mp3.stem}_gtts_raw.mp3")
-
-    tts = gTTS(text=text, lang="vi", slow=False)
-    tts.save(str(raw_mp3))
-
-    if abs(atempo - 1.0) > 0.005:
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(raw_mp3),
-            "-af",
-            f"atempo={atempo:.3f}",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            str(output_mp3),
-        ]
-        _run_subprocess(cmd, f"gTTS atempo={atempo:.3f} for {output_mp3.name}")
-        try:
-            raw_mp3.unlink()
-        except OSError:
-            pass
+    if gtts_tempo is not None:
+        effective_tempo = round(max(0.5, min(2.0, float(gtts_tempo))), 3)
+    elif rate == DEFAULT_VOICE_RATE:
+        effective_tempo = DEFAULT_GTTS_TEMPO
     else:
-        raw_mp3.replace(output_mp3)
+        effective_tempo = parse_rate_to_atempo(rate)
+
+    raw_mp3 = output_mp3.with_name(f"{output_mp3.stem}_gtts_raw.mp3")
+    try:
+        tts = gTTS(text=text, lang="vi", slow=False)
+        tts.save(str(raw_mp3))
+        _apply_vocal_polish_ffmpeg(
+            raw_mp3,
+            output_mp3,
+            is_gtts=True,
+            gtts_tempo=effective_tempo,
+            gtts_pitch_factor=DEFAULT_GTTS_PITCH_FACTOR,
+            trim_silence=trim_silence,
+            vocal_presence_eq=vocal_presence_eq,
+            sample_rate=sample_rate,
+        )
+    finally:
+        if raw_mp3.exists():
+            try:
+                raw_mp3.unlink()
+            except OSError:
+                pass
 
 
 def synthesize_scene_tts(
     text: str,
     output_mp3: str | Path,
-    voice: str = "vi-VN-HoaiMyNeural",
-    rate: str = "+10%",
-    pitch: str = "+0Hz",
-    volume: str = "+0%",
+    voice: str = DEFAULT_VOICE,
+    rate: str = DEFAULT_VOICE_RATE,
+    pitch: str = DEFAULT_VOICE_PITCH,
+    volume: str = DEFAULT_VOICE_VOLUME,
     prefer_engine: str = "edge-tts",
+    gtts_tempo: float | None = None,
+    trim_silence: bool = True,
+    vocal_presence_eq: bool = True,
+    sample_rate: int = 48000,
+    max_duration_sec: float | None = None,
 ) -> dict[str, Any]:
-    """Synthesize a single scene narration MP3 (edge-tts primary, automatic gTTS fallback)."""
+    """Synthesize a single scene narration MP3 (edge-tts primary with expressive prosody, automatic gTTS fallback)."""
     clean_text = unicodedata.normalize("NFC", text).strip()
     if not clean_text:
         raise ValueError("Scene narration text cannot be empty.")
@@ -190,40 +700,82 @@ def synthesize_scene_tts(
     out_path = Path(output_mp3)
     boundaries: list[dict[str, Any]] = []
     tts_engine = "edge-tts"
+    used_voice = voice
+    phrase_count = len(split_expressive_phrases(clean_text))
     fallback_reason: str | None = None
+
+    def _run_gtts() -> None:
+        # Preserve 3-arg call signature when optional polish args are at defaults for backward-compatible mocks
+        if (
+            gtts_tempo is None
+            and trim_silence is True
+            and vocal_presence_eq is True
+            and sample_rate == 48000
+        ):
+            _synthesize_gtts_fallback(clean_text, out_path, rate=rate)
+        else:
+            _synthesize_gtts_fallback(
+                clean_text,
+                out_path,
+                rate=rate,
+                gtts_tempo=gtts_tempo,
+                trim_silence=trim_silence,
+                vocal_presence_eq=vocal_presence_eq,
+                sample_rate=sample_rate,
+            )
 
     if prefer_engine == "edge-tts":
         try:
-            boundaries = asyncio.run(
-                _synthesize_edge_tts_async(
+            used_voice, boundaries, phrase_count = asyncio.run(
+                _synthesize_edge_expressive_async(
                     text=clean_text,
                     output_mp3=out_path,
                     voice=voice,
                     rate=rate,
                     pitch=pitch,
                     volume=volume,
-                    boundary="WordBoundary",
-                    timeout_sec=15.0,
+                    trim_silence=trim_silence,
+                    vocal_presence_eq=vocal_presence_eq,
+                    sample_rate=sample_rate,
                 )
             )
             tts_engine = "edge-tts"
         except Exception as exc:
             fallback_reason = f"{type(exc).__name__}: {exc}"
-            _synthesize_gtts_fallback(clean_text, out_path, rate=rate)
+            _run_gtts()
             tts_engine = "gtts"
+            used_voice = "gtts-vi"
             boundaries = []
     else:
-        _synthesize_gtts_fallback(clean_text, out_path, rate=rate)
+        _run_gtts()
         tts_engine = "gtts"
+        used_voice = "gtts-vi"
         boundaries = []
 
     duration = probe_audio_duration(out_path)
+    hook_clamped = False
+    hook_clamp_tempo = 1.0
+    if max_duration_sec is not None and duration > max_duration_sec:
+        duration, hook_clamp_tempo = clamp_audio_duration(
+            out_path,
+            max_duration_sec=max_duration_sec,
+            max_atempo=HOOK_CLAMP_MAX_ATEMPO,
+            sample_rate=sample_rate,
+        )
+        if hook_clamp_tempo > 1.0:
+            hook_clamped = True
+            _scale_boundaries(boundaries, 1.0 / hook_clamp_tempo)
+
     return {
         "audio_path": str(out_path),
         "duration": duration,
         "boundaries": boundaries,
         "text": clean_text,
         "tts_engine": tts_engine,
+        "voice": used_voice,
+        "phrase_count": phrase_count,
+        "hook_clamped": hook_clamped,
+        "hook_clamp_tempo": hook_clamp_tempo,
         "fallback_reason": fallback_reason,
     }
 
@@ -671,10 +1223,19 @@ def synthesize_job_narration(
     video_cfg = cfg.get("video", {})
     sub_cfg = cfg.get("subtitles", {})
 
-    voice = str(job.get("voice") or tts_cfg.get("default_voice", "vi-VN-HoaiMyNeural"))
-    rate = str(job.get("voice_rate") or tts_cfg.get("voice_rate", "+10%"))
-    pitch = str(job.get("voice_pitch") or tts_cfg.get("voice_pitch", "+0Hz"))
-    volume = str(job.get("voice_volume") or tts_cfg.get("voice_volume", "+0%"))
+    voice = str(job.get("voice") or tts_cfg.get("default_voice", DEFAULT_VOICE))
+    rate = str(job.get("voice_rate") or tts_cfg.get("voice_rate", DEFAULT_VOICE_RATE))
+    pitch = str(job.get("voice_pitch") or tts_cfg.get("voice_pitch", DEFAULT_VOICE_PITCH))
+    volume = str(job.get("voice_volume") or tts_cfg.get("voice_volume", DEFAULT_VOICE_VOLUME))
+    gtts_tempo = float(job.get("gtts_tempo") or tts_cfg.get("gtts_tempo", DEFAULT_GTTS_TEMPO))
+    trim_silence = bool(
+        job["trim_silence"] if "trim_silence" in job else tts_cfg.get("trim_silence", True)
+    )
+    vocal_presence_eq = bool(
+        job["vocal_presence_eq"]
+        if "vocal_presence_eq" in job
+        else tts_cfg.get("vocal_presence_eq", True)
+    )
     sample_rate = int(video_cfg.get("audio_sample_rate", 48000))
     fps = int(video_cfg.get("fps", 30))
     max_chars_per_line = int(sub_cfg.get("max_chars_per_line", 24))
@@ -683,6 +1244,11 @@ def synthesize_job_narration(
     style = str(job.get("style") or "standard").strip().lower()
     style_opts = job.get("style_options") if isinstance(job.get("style_options"), dict) else {}
     hide_subtitles_in_red_split = bool(style_opts.get("hide_subtitles_in_red_split", True))
+    hook_max_duration_sec = float(
+        job.get("hook_max_duration_sec")
+        or style_opts.get("hook_max_duration_sec")
+        or tts_cfg.get("hook_max_duration_sec", DEFAULT_HOOK_MAX_DURATION_SEC)
+    )
 
     scenes = job.get("scenes") or []
     if not scenes:
@@ -722,6 +1288,8 @@ def synthesize_job_narration(
             speech_dur = 0.0
             boundary_count = 0
             scene_cues: list[dict[str, Any]] = []
+            hook_clamped = False
+            hook_clamp_tempo = 1.0
         else:
             synth = synthesize_scene_tts(
                 text=narration,
@@ -731,6 +1299,10 @@ def synthesize_job_narration(
                 pitch=pitch,
                 volume=volume,
                 prefer_engine=preferred_engine,
+                gtts_tempo=gtts_tempo,
+                trim_silence=trim_silence,
+                vocal_presence_eq=vocal_presence_eq,
+                sample_rate=sample_rate,
             )
             used_engine = str(synth["tts_engine"])
             engines_used.append(used_engine)
@@ -741,6 +1313,22 @@ def synthesize_job_narration(
                 preferred_engine = "gtts"
 
             speech_dur = float(synth["duration"])
+            scene_boundaries = list(synth["boundaries"])
+            hook_clamped = bool(synth.get("hook_clamped", False))
+            hook_clamp_tempo = float(synth.get("hook_clamp_tempo", 1.0))
+
+            # Clamp red_split_beatdrop Scene 1 hook audio cleanly within hook_max_duration_sec (<= 9.5s)
+            if style == "red_split_beatdrop" and idx == 0 and speech_dur > hook_max_duration_sec:
+                speech_dur, clamp_tempo = clamp_audio_duration(
+                    raw_mp3,
+                    max_duration_sec=hook_max_duration_sec,
+                    max_atempo=HOOK_CLAMP_MAX_ATEMPO,
+                    sample_rate=sample_rate,
+                )
+                if clamp_tempo > 1.0:
+                    hook_clamped = True
+                    hook_clamp_tempo = round(hook_clamp_tempo * clamp_tempo, 3)
+                    _scale_boundaries(scene_boundaries, 1.0 / clamp_tempo)
 
             pad_before = 0.12 if idx == 0 else 0.18
             pad_after = 0.35 if idx < len(scenes) - 1 else 0.45
@@ -752,10 +1340,10 @@ def synthesize_job_narration(
             padded_wavs.append(padded_wav)
 
             speech_start = cursor + pad_before
-            boundary_count = len(synth["boundaries"])
+            boundary_count = len(scene_boundaries)
             scene_cues = build_scene_cue_events(
                 narration=narration,
-                boundaries=synth["boundaries"],
+                boundaries=scene_boundaries,
                 speech_start=speech_start,
                 speech_duration=speech_dur,
                 max_chars_per_line=max_chars_per_line,
@@ -780,6 +1368,8 @@ def synthesize_job_narration(
                 "duration": scene_dur,
                 "speech_start": round(speech_start, 3),
                 "speech_duration": round(speech_dur, 3),
+                "hook_clamped": hook_clamped,
+                "hook_clamp_tempo": hook_clamp_tempo,
                 "boundary_count": boundary_count,
                 "cue_count": len(scene_cues),
             }
@@ -812,6 +1402,9 @@ def synthesize_job_narration(
         "tts_fallback_reason": fallback_reason,
         "voice": voice,
         "rate": rate,
+        "pitch": pitch,
+        "gtts_tempo": gtts_tempo,
+        "hook_max_duration_sec": hook_max_duration_sec,
         "total_duration": round(cursor, 3),
         "narration_wav": str(narration_wav),
         "subtitles_ass": str(ass_path),

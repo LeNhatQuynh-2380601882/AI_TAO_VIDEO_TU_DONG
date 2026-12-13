@@ -19,9 +19,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "min_lead_minutes": 10,
     "tts": {
         "default_voice": "vi-VN-HoaiMyNeural",
-        "voice_rate": "+10%",
-        "voice_pitch": "+0Hz",
+        "voice_rate": "+24%",
+        "voice_pitch": "+5Hz",
         "voice_volume": "+0%",
+        "gtts_tempo": 1.28,
+        "hook_max_duration_sec": 9.5,
+        "trim_silence": True,
+        "vocal_presence_eq": True,
     },
     "video": {
         "width": 1080,
