@@ -196,6 +196,17 @@ def _extract_non_tiktok_urls(text: str) -> list[str]:
     return bad
 
 
+def _has_positive_duration(scene: dict[str, Any]) -> bool:
+    """Return True when scene specifies a positive numeric duration_sec."""
+    raw = scene.get("duration_sec")
+    if raw is None or isinstance(raw, bool):
+        return False
+    try:
+        return float(raw) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _scan_text_field(
     field_name: str,
     text: str,
@@ -352,12 +363,22 @@ def check_job_policy(
     total_words = 0
     hook_word_count = 0
     hook_first_clause_word_count = 0
+    is_music_showcase = (
+        isinstance(scenes, list)
+        and len(scenes) >= 2
+        and all(
+            not _normalize(str(sc.get("narration", ""))).strip()
+            and (is_red_split or _has_positive_duration(sc))
+            for sc in scenes[1:]
+        )
+    )
     for idx, scene in enumerate(scenes):
         narration = _normalize(str(scene.get("narration", "")))
         field = f"scenes[{idx}].narration"
         if not narration.strip():
-            # In red_split_beatdrop, Scenes 2..N may be silent beat-drop visual cuts
-            if is_red_split and idx > 0:
+            # Scenes 2..N may be silent music-showcase / beat-drop visual cuts
+            # (red_split_beatdrop allows default duration; standard requires duration_sec > 0)
+            if idx > 0 and (is_red_split or _has_positive_duration(scene)):
                 pass
             else:
                 errors.append(
@@ -365,7 +386,11 @@ def check_job_policy(
                         "code": "EMPTY_NARRATION",
                         "field": field,
                         "match": "",
-                        "message": f"Scene {idx + 1} không có lời thoại (narration).",
+                        "message": (
+                            f"Scene {idx + 1} không có lời thoại (narration)."
+                            if idx == 0 or is_red_split
+                            else f"Scene {idx + 1} không có lời thoại (narration) và thiếu duration_sec > 0 cho chế độ nhạc beat-drop."
+                        ),
                     }
                 )
         else:
@@ -468,6 +493,26 @@ def check_job_policy(
                     "field": "scenes",
                     "match": str(total_words),
                     "message": f"Tổng số từ lời thoại quá ít ({total_words} từ) cho mở đầu hook.",
+                }
+            )
+        elif total_words > 220:
+            errors.append(
+                {
+                    "code": "TOTAL_WORDS_TOO_LONG",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại quá dài ({total_words} từ), dễ vượt quá 60 giây.",
+                }
+            )
+    elif is_music_showcase:
+        # 3-second-only voice hook (Scenes 2..N are pure music showcase): allow >= 6 words with no short-word warning
+        if total_words < 6:
+            errors.append(
+                {
+                    "code": "TOTAL_WORDS_TOO_SHORT",
+                    "field": "scenes",
+                    "match": str(total_words),
+                    "message": f"Tổng số từ lời thoại quá ít ({total_words} từ; tối thiểu 6 từ cho hook 3 giây đầu).",
                 }
             )
         elif total_words > 220:
@@ -588,6 +633,7 @@ def check_job_policy(
             "hook_word_limit": hook_word_limit,
             "hook_banner_word_count": hook_banner_wc,
             "total_word_count": total_words,
+            "music_showcase_mode": is_music_showcase,
             "hashtag_count": hashtag_count,
             "cart_url_valid": cart_url_valid,
         },

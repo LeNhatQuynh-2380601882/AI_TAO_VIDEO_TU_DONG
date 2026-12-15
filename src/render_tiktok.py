@@ -1565,6 +1565,7 @@ def _mix_and_normalize_audio(
     target_tp = float(video_cfg.get("target_tp", -1.5))
 
     is_red_split = style == "red_split_beatdrop"
+    use_beatdrop_audio = is_red_split or (beat_drop_sec is not None)
     mixed_raw = work_dir / "audio_mixed_raw.wav"
 
     opening_sfx_path: Path | None = None
@@ -1592,7 +1593,7 @@ def _mix_and_normalize_audio(
             f"alimiter=limit=0.95[mix]"
         )
 
-    if is_red_split:
+    if use_beatdrop_audio:
         drop_t = float(beat_drop_sec) if beat_drop_sec is not None else min(6.0, total_duration * 0.45)
         if bgm_source is None:
             bgm_path = generate_beatdrop_bgm_wav(
@@ -2043,7 +2044,8 @@ def build_tiktok_video(
     width = int(video_cfg.get("width", 1080))
     height = int(video_cfg.get("height", 1920))
     fps = int(video_cfg.get("fps", 30))
-    trans_dur = 0.18 if is_red_split else float(video_cfg.get("transition_duration", 0.25))
+    is_beatdrop_mode = is_red_split or (beat_drop_sec is not None)
+    trans_dur = 0.18 if is_beatdrop_mode else float(video_cfg.get("transition_duration", 0.25))
     hook_text = str(job.get("hook_banner", "")).strip()
 
     clips_dir = work_dir / "clips"
@@ -2095,7 +2097,7 @@ def build_tiktok_video(
 
             label_overlay: Path | None = None
             label_text = str(raw_scene.get("label", "")).strip()
-            if is_red_split and label_text:
+            if label_text:
                 label_overlay = clips_dir / f"scene_{idx + 1:02d}_label.png"
                 create_variant_label_overlay(label_text, label_overlay, config=cfg)
 
@@ -2220,7 +2222,7 @@ def build_tiktok_video(
 
     # Burn UTF-8 ASS subtitles when cues are present (run with cwd=work_dir so Windows path escaping is clean)
     has_subtitles = int(timeline.get("cue_count", 0)) > 0
-    if is_red_split and not has_subtitles:
+    if not has_subtitles:
         filter_parts.append(f"[{current_v}]format=yuv420p[vout]")
     else:
         filter_parts.append(f"[{current_v}]ass=subtitles.ass,format=yuv420p[vout]")

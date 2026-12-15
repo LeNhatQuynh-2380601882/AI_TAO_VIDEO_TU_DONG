@@ -27,6 +27,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import shutil
 import subprocess
@@ -1245,10 +1246,16 @@ def synthesize_job_narration(
     style = str(job.get("style") or "standard").strip().lower()
     style_opts = job.get("style_options") if isinstance(job.get("style_options"), dict) else {}
     hide_subtitles_in_red_split = bool(style_opts.get("hide_subtitles_in_red_split", True))
-    hook_max_duration_sec = float(
-        job.get("hook_max_duration_sec")
-        or style_opts.get("hook_max_duration_sec")
-        or tts_cfg.get("hook_max_duration_sec", DEFAULT_HOOK_MAX_DURATION_SEC)
+    raw_explicit_hook_max = (
+        job["hook_max_duration_sec"]
+        if job.get("hook_max_duration_sec") is not None
+        else style_opts.get("hook_max_duration_sec")
+    )
+    explicit_hook_max = float(raw_explicit_hook_max) if raw_explicit_hook_max is not None else None
+    hook_max_duration_sec = (
+        explicit_hook_max
+        if explicit_hook_max is not None
+        else float(tts_cfg.get("hook_max_duration_sec", DEFAULT_HOOK_MAX_DURATION_SEC))
     )
     raw_opening_lead = (
         job["opening_lead_sec"]
@@ -1260,6 +1267,15 @@ def synthesize_job_narration(
     scenes = job.get("scenes") or []
     if not scenes:
         raise ValueError("job.json contains no scenes to synthesize.")
+
+    only_scene1_narrated_input = (
+        len(scenes) >= 2
+        and bool(unicodedata.normalize("NFC", str(scenes[0].get("narration", ""))).strip())
+        and all(
+            not unicodedata.normalize("NFC", str(sc.get("narration", ""))).strip()
+            for sc in scenes[1:]
+        )
+    )
 
     work = Path(work_dir)
     audio_dir = work / "audio"
@@ -1324,29 +1340,60 @@ def synthesize_job_narration(
             hook_clamped = bool(synth.get("hook_clamped", False))
             hook_clamp_tempo = float(synth.get("hook_clamp_tempo", 1.0))
 
-            # Clamp red_split_beatdrop Scene 1 hook audio cleanly within hook_max_duration_sec (<= 9.5s)
-            if style == "red_split_beatdrop" and idx == 0 and speech_dur > hook_max_duration_sec:
-                speech_dur, clamp_tempo = clamp_audio_duration(
-                    raw_mp3,
-                    max_duration_sec=hook_max_duration_sec,
-                    max_atempo=HOOK_CLAMP_MAX_ATEMPO,
-                    sample_rate=sample_rate,
-                )
-                if clamp_tempo > 1.0:
-                    hook_clamped = True
-                    hook_clamp_tempo = round(hook_clamp_tempo * clamp_tempo, 3)
-                    _scale_boundaries(scene_boundaries, 1.0 / clamp_tempo)
-
             pad_before = opening_lead_sec if idx == 0 else 0.18
+            should_clamp_hook = idx == 0 and (
+                explicit_hook_max is not None
+                or style == "red_split_beatdrop"
+                or only_scene1_narrated_input
+            )
+            min_tail_pad = 0.12
+
+            # Clamp Scene 1 hook audio cleanly within hook_max_duration_sec when applicable
+            if should_clamp_hook and hook_max_duration_sec > 0:
+                max_speech_dur = max(0.5, hook_max_duration_sec - pad_before - min_tail_pad)
+                if speech_dur > max_speech_dur:
+                    speech_dur, clamp_tempo = clamp_audio_duration(
+                        raw_mp3,
+                        max_duration_sec=max_speech_dur,
+                        max_atempo=HOOK_CLAMP_MAX_ATEMPO,
+                        sample_rate=sample_rate,
+                    )
+                    if clamp_tempo > 1.0:
+                        hook_clamped = True
+                        hook_clamp_tempo = round(hook_clamp_tempo * clamp_tempo, 3)
+                        _scale_boundaries(scene_boundaries, 1.0 / clamp_tempo)
+
             pad_after = 0.35 if idx < len(scenes) - 1 else 0.45
-            min_scene_dur = float(scene.get("duration_sec") or scene.get("min_duration", 2.0))
-            scene_dur = max(min_scene_dur, pad_before + speech_dur + pad_after)
-            scene_dur = round(round(scene_dur * fps) / fps, 3)
+            if (
+                should_clamp_hook
+                and hook_max_duration_sec > 0
+                and pad_before + speech_dur + pad_after > hook_max_duration_sec
+            ):
+                pad_after = max(min_tail_pad, hook_max_duration_sec - pad_before - speech_dur)
+
+            default_min_dur = (
+                min(2.0, hook_max_duration_sec)
+                if should_clamp_hook and hook_max_duration_sec > 0
+                else 2.0
+            )
+            min_scene_dur = float(scene.get("duration_sec") or scene.get("min_duration", default_min_dur))
+            raw_scene_dur = max(min_scene_dur, pad_before + speech_dur + pad_after)
+            if (
+                should_clamp_hook
+                and hook_max_duration_sec > 0
+                and raw_scene_dur <= hook_max_duration_sec + 1e-4
+            ):
+                max_frames = max(1, int(math.floor(hook_max_duration_sec * fps + 1e-9)))
+                frames = min(max_frames, max(1, int(round(raw_scene_dur * fps))))
+                scene_dur = round(frames / fps, 3)
+            else:
+                scene_dur = round(round(raw_scene_dur * fps) / fps, 3)
 
             _pad_audio_to_wav(raw_mp3, padded_wav, pad_before, scene_dur, sample_rate=sample_rate)
             padded_wavs.append(padded_wav)
 
             speech_start = cursor + pad_before
+            scene_end = round(cursor + scene_dur, 3)
             boundary_count = len(scene_boundaries)
             scene_cues = build_scene_cue_events(
                 narration=narration,
@@ -1356,6 +1403,10 @@ def synthesize_job_narration(
                 max_chars_per_line=max_chars_per_line,
                 max_lines=max_lines,
             )
+            # Keep cues strictly inside this scene's time window (never bleed into silent music showcase)
+            for cue in scene_cues:
+                if float(cue["end"]) > scene_end:
+                    cue["end"] = round(max(float(cue["start"]) + 0.1, scene_end), 3)
             if not (style == "red_split_beatdrop" and hide_subtitles_in_red_split and idx == 0):
                 all_cues.extend(scene_cues)
 
@@ -1397,9 +1448,14 @@ def synthesize_job_narration(
     else:
         active_engine = "gtts"
 
+    only_scene1_narrated = (
+        len(timeline_scenes) >= 2
+        and bool(timeline_scenes[0]["narration"])
+        and all(not sc["narration"] for sc in timeline_scenes[1:])
+    )
     beat_drop_sec = (
         round(float(timeline_scenes[0]["end"]), 3)
-        if style == "red_split_beatdrop" and len(timeline_scenes) >= 2
+        if len(timeline_scenes) >= 2 and (style == "red_split_beatdrop" or only_scene1_narrated)
         else None
     )
     timeline = {
