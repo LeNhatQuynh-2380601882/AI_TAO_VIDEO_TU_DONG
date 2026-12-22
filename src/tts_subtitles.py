@@ -1,10 +1,10 @@
 """Per-scene Vietnamese TTS synthesis (edge-tts primary + gTTS fallback) and Safe Zone ASS subtitles.
 
 Features:
-- Primary: synthesizes each scene's narration via edge-tts (default vi-VN-HoaiMyNeural,
-  +24% rate, +5Hz pitch) with SentenceBoundary, clean fast retries (up to 2 attempts/voice,
+- Primary: synthesizes each scene's narration via edge-tts (default vi-VN-NamMinhNeural,
+  +24% rate, +3Hz pitch) with SentenceBoundary, clean fast retries (up to 2 attempts/voice,
   0.5s backoff, connect_timeout=8, receive_timeout=20), and automatic alternate voice
-  fallback (vi-VN-NamMinhNeural) before falling back to gTTS.
+  fallback (vi-VN-HoaiMyNeural) before falling back to gTTS.
 - Phrase-level expressive intonation ("nhấn nhá"): splits narration on natural sentence/clause
   boundaries (`.`, `!`, `?`, `—`) and synthesizes each phrase with lively prosody variation
   (brighter +2Hz pitch & crisp pace on questions/exclamations) separated by crisp 0.07s
@@ -46,9 +46,9 @@ TICKS_PER_SECOND = 10_000_000.0
 
 SAFE_FONT_NAMES = ("Arial", "Segoe UI")
 
-DEFAULT_VOICE = "vi-VN-HoaiMyNeural"
+DEFAULT_VOICE = "vi-VN-NamMinhNeural"
 DEFAULT_VOICE_RATE = "+24%"
-DEFAULT_VOICE_PITCH = "+5Hz"
+DEFAULT_VOICE_PITCH = "+3Hz"
 DEFAULT_VOICE_VOLUME = "+0%"
 DEFAULT_GTTS_TEMPO = 1.28
 DEFAULT_GTTS_PITCH_FACTOR = 1.04
@@ -60,7 +60,7 @@ EDGE_CONNECT_TIMEOUT_SEC = 8
 EDGE_RECEIVE_TIMEOUT_SEC = 20
 EDGE_MAX_ATTEMPTS_PER_VOICE = 2
 EDGE_RETRY_BACKOFF_SEC = 0.5
-EDGE_VI_ALTERNATE_VOICES = ("vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural")
+EDGE_VI_ALTERNATE_VOICES = ("vi-VN-NamMinhNeural", "vi-VN-HoaiMyNeural")
 
 
 def _run_subprocess(cmd: list[str], error_context: str) -> subprocess.CompletedProcess[str]:
@@ -170,7 +170,7 @@ def compute_phrase_prosody(
 ) -> dict[str, str]:
     """Compute lively phrase-level prosody ('nhấn nhá') for energetic TikTok Vietnamese delivery."""
     rate_pct = _parse_signed_int(base_rate, "%", default=24)
-    pitch_hz = _parse_signed_int(base_pitch, "Hz", default=5)
+    pitch_hz = _parse_signed_int(base_pitch, "Hz", default=3)
     stripped = (phrase or "").rstrip()
 
     if stripped.endswith("?"):
@@ -1244,8 +1244,12 @@ def synthesize_job_narration(
     max_lines = int(sub_cfg.get("max_lines", 2))
 
     style = str(job.get("style") or "standard").strip().lower()
+    is_red_split = style == "red_split_beatdrop"
+    is_gradient_hero = style == "gradient_hero_beatdrop"
+    is_beatdrop_preset = is_red_split or is_gradient_hero
     style_opts = job.get("style_options") if isinstance(job.get("style_options"), dict) else {}
     hide_subtitles_in_red_split = bool(style_opts.get("hide_subtitles_in_red_split", True))
+    hide_subtitles_in_gradient_hero = bool(style_opts.get("hide_subtitles_in_scene1", True))
     raw_explicit_hook_max = (
         job["hook_max_duration_sec"]
         if job.get("hook_max_duration_sec") is not None
@@ -1297,7 +1301,7 @@ def synthesize_job_narration(
 
         if not narration:
             raw_dur = scene.get("duration_sec")
-            if raw_dur is None and style == "red_split_beatdrop" and idx > 0:
+            if raw_dur is None and is_beatdrop_preset and idx > 0:
                 raw_dur = 2.2
             if raw_dur is None or float(raw_dur) <= 0:
                 raise ValueError(
@@ -1343,7 +1347,7 @@ def synthesize_job_narration(
             pad_before = opening_lead_sec if idx == 0 else 0.18
             should_clamp_hook = idx == 0 and (
                 explicit_hook_max is not None
-                or style == "red_split_beatdrop"
+                or is_beatdrop_preset
                 or only_scene1_narrated_input
             )
             min_tail_pad = 0.12
@@ -1407,7 +1411,11 @@ def synthesize_job_narration(
             for cue in scene_cues:
                 if float(cue["end"]) > scene_end:
                     cue["end"] = round(max(float(cue["start"]) + 0.1, scene_end), 3)
-            if not (style == "red_split_beatdrop" and hide_subtitles_in_red_split and idx == 0):
+            suppress_scene1_subs = idx == 0 and (
+                (is_red_split and hide_subtitles_in_red_split)
+                or (is_gradient_hero and hide_subtitles_in_gradient_hero)
+            )
+            if not suppress_scene1_subs:
                 all_cues.extend(scene_cues)
 
         timeline_scenes.append(
@@ -1455,7 +1463,7 @@ def synthesize_job_narration(
     )
     beat_drop_sec = (
         round(float(timeline_scenes[0]["end"]), 3)
-        if len(timeline_scenes) >= 2 and (style == "red_split_beatdrop" or only_scene1_narrated)
+        if len(timeline_scenes) >= 2 and (is_beatdrop_preset or only_scene1_narrated)
         else None
     )
     timeline = {

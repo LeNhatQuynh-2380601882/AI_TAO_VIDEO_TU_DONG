@@ -302,6 +302,8 @@ def check_job_policy(
     category = _normalize(str(job.get("category", "general"))).strip().lower()
     style = _normalize(str(job.get("style") or "standard")).strip().lower()
     is_red_split = style == "red_split_beatdrop"
+    is_gradient_hero = style == "gradient_hero_beatdrop"
+    is_beatdrop_preset = is_red_split or is_gradient_hero
     if strict is None:
         strict_mode = bool(job.get("strict_mode", False)) or (category in STRICT_CATEGORIES)
     else:
@@ -346,6 +348,11 @@ def check_job_policy(
             }
         )
 
+    style_opts = job.get("style_options") if isinstance(job.get("style_options"), dict) else {}
+    kicker_text = _normalize(str(style_opts.get("kicker_text", ""))).strip()
+    if kicker_text:
+        _scan_text_field("style_options.kicker_text", kicker_text, strict_mode, errors, warnings)
+
     _scan_text_field("caption", caption, strict_mode, errors, warnings, allow_tiktok_urls=True)
 
     for idx, tag in enumerate(hashtags):
@@ -368,7 +375,7 @@ def check_job_policy(
         and len(scenes) >= 2
         and all(
             not _normalize(str(sc.get("narration", ""))).strip()
-            and (is_red_split or _has_positive_duration(sc))
+            and (is_beatdrop_preset or _has_positive_duration(sc))
             for sc in scenes[1:]
         )
     )
@@ -377,8 +384,8 @@ def check_job_policy(
         field = f"scenes[{idx}].narration"
         if not narration.strip():
             # Scenes 2..N may be silent music-showcase / beat-drop visual cuts
-            # (red_split_beatdrop allows default duration; standard requires duration_sec > 0)
-            if idx > 0 and (is_red_split or _has_positive_duration(scene)):
+            # (red_split_beatdrop & gradient_hero_beatdrop allow default duration; standard requires duration_sec > 0)
+            if idx > 0 and (is_beatdrop_preset or _has_positive_duration(scene)):
                 pass
             else:
                 errors.append(
@@ -388,7 +395,7 @@ def check_job_policy(
                         "match": "",
                         "message": (
                             f"Scene {idx + 1} không có lời thoại (narration)."
-                            if idx == 0 or is_red_split
+                            if idx == 0 or is_beatdrop_preset
                             else f"Scene {idx + 1} không có lời thoại (narration) và thiếu duration_sec > 0 cho chế độ nhạc beat-drop."
                         ),
                     }
@@ -474,7 +481,7 @@ def check_job_policy(
                 )
 
     hook_banner_wc = count_words(hook_banner)
-    if hook_banner_wc > (18 if is_red_split else 14):
+    if hook_banner_wc > (18 if is_beatdrop_preset else 14):
         warnings.append(
             {
                 "code": "HOOK_BANNER_LONG",

@@ -51,6 +51,12 @@ DEFAULT_RED_SPLIT_OPTIONS: dict[str, Any] = {
     "hide_subtitles_in_red_split": True,
 }
 
+DEFAULT_GRADIENT_HERO_OPTIONS: dict[str, Any] = {
+    "gradient_color": "#0B47B8",
+    "kicker_text": "",
+    "hide_subtitles_in_scene1": True,
+}
+
 
 def resolve_style_options(job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Return normalized (style_name, style_options) for a job dict."""
@@ -62,6 +68,15 @@ def resolve_style_options(job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         "divider_height_px": max(0, int(raw_opts.get("divider_height_px", DEFAULT_RED_SPLIT_OPTIONS["divider_height_px"]))),
         "hide_subtitles_in_red_split": bool(
             raw_opts.get("hide_subtitles_in_red_split", DEFAULT_RED_SPLIT_OPTIONS["hide_subtitles_in_red_split"])
+        ),
+        "gradient_color": str(
+            raw_opts.get("gradient_color") or DEFAULT_GRADIENT_HERO_OPTIONS["gradient_color"]
+        ).strip(),
+        "kicker_text": unicodedata.normalize(
+            "NFC", str(raw_opts.get("kicker_text") or DEFAULT_GRADIENT_HERO_OPTIONS["kicker_text"])
+        ).strip(),
+        "hide_subtitles_in_scene1": bool(
+            raw_opts.get("hide_subtitles_in_scene1", DEFAULT_GRADIENT_HERO_OPTIONS["hide_subtitles_in_scene1"])
         ),
     }
     return style, opts
@@ -248,6 +263,151 @@ def create_red_split_panel_overlay(
                     fill=(255, 255, 255, 255),
                     stroke_width=2,
                     stroke_fill=(20, 4, 8, 175),
+                )
+                y_cursor += lh + line_gap
+
+    out_path = Path(output_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, "PNG")
+    return out_path
+
+
+def _fit_gradient_hero_hook_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: int = 820,
+    max_height: int = 300,
+    config: dict[str, Any] | None = None,
+) -> tuple[ImageFont.FreeTypeFont, list[str], int]:
+    """Fit bold ALL-CAPS Vietnamese hook text into gradient-hero safe zone (~46-50px preferred)."""
+    for size in (50, 48, 46, 44, 42, 38, 34):
+        font = _load_red_split_font(size, config=config)
+        lines, overflowed = _wrap_multiline_text(draw, text, font, max_width=max_width, max_lines=5)
+        if not lines:
+            return font, [], size
+        line_gap = max(12, int(round(size * 0.28)))
+        line_h = int(round(size * 1.15))
+        total_h = len(lines) * line_h + max(0, len(lines) - 1) * line_gap
+        if not overflowed and total_h <= max_height:
+            return font, lines, size
+
+    font = _load_red_split_font(34, config=config)
+    lines, _ = _wrap_multiline_text(draw, text, font, max_width=max_width, max_lines=5)
+    return font, lines, 34
+
+
+def create_gradient_hero_overlay(
+    hook_text: str,
+    output_png: str | Path,
+    style_options: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Create 1080x1920 RGBA gradient poster overlay for gradient_hero_beatdrop Scene 1.
+
+    - Vertical bottom gradient in `gradient_color` (default #0B47B8 Royal Blue):
+      transparent for y=0..820, smoothly ramping alpha 0 -> 240 across y=820..1300,
+      solid alpha=255 for y=1300..1920.
+    - Optional bold gold/yellow `kicker_text` with crisp dark outline at x=68, y=1040.
+    - Bold ALL-CAPS white Vietnamese `hook_banner` (explicit '\\n' supported, ~46-50px)
+      with crisp black drop shadow, left-aligned at x=68, y=1110..1410, max width 820px
+      so it stays completely clear of TikTok right-side buttons and bottom y>=1460 UI.
+    """
+    cfg = config or load_config()
+    width = int(cfg["video"]["width"])
+    height = int(cfg["video"]["height"])
+    opts = {**DEFAULT_GRADIENT_HERO_OPTIONS, **(style_options or {})}
+
+    grad_rgb = _parse_hex_color(str(opts["gradient_color"]), fallback=(11, 71, 184))
+    ramp_start_y = 820
+    ramp_end_y = 1300
+
+    # Build exact 1px-wide vertical RGBA gradient strip then expand horizontally
+    strip_pixels: list[tuple[int, int, int, int]] = []
+    ramp_span = max(1, ramp_end_y - ramp_start_y)
+    for y in range(height):
+        if y <= ramp_start_y:
+            strip_pixels.append((0, 0, 0, 0))
+        elif y < ramp_end_y:
+            t = (y - ramp_start_y) / ramp_span
+            smooth = t * t * (3.0 - 2.0 * t)
+            alpha = int(round(240.0 * smooth))
+            strip_pixels.append((*grad_rgb, alpha))
+        else:
+            strip_pixels.append((*grad_rgb, 255))
+
+    strip = Image.new("RGBA", (1, height))
+    strip.putdata(strip_pixels)
+    canvas = strip.resize((width, height), resample=Image.Resampling.NEAREST)
+    draw = ImageDraw.Draw(canvas)
+
+    text_x = 68
+    max_text_w = min(820, width - text_x - 192)
+
+    # Optional kicker / hashtag line above hook text at x=68, y=1040
+    kicker = unicodedata.normalize("NFC", str(opts.get("kicker_text") or "")).strip()
+    if kicker:
+        kicker_font = _load_red_split_font(38, config=cfg)
+        for ksize in (38, 36, 34, 30, 26):
+            cand_font = _load_red_split_font(ksize, config=cfg)
+            kbb = draw.textbbox((0, 0), kicker, font=cand_font)
+            kicker_font = cand_font
+            if (kbb[2] - kbb[0]) <= max_text_w:
+                break
+        kbb = draw.textbbox((0, 0), kicker, font=kicker_font)
+        kicker_draw_y = 1040 - kbb[1]
+        # Crisp black drop shadow + bold gold/yellow with dark outline
+        draw.text((text_x + 2, kicker_draw_y + 3), kicker, font=kicker_font, fill=(0, 0, 0, 220))
+        draw.text(
+            (text_x, kicker_draw_y),
+            kicker,
+            font=kicker_font,
+            fill=(255, 214, 51, 255),
+            stroke_width=3,
+            stroke_fill=(12, 14, 20, 235),
+        )
+
+    # Bold ALL-CAPS Vietnamese Hook text at x=68, y=1110..1410, max width 820px
+    clean_hook = unicodedata.normalize("NFC", hook_text or "").strip().upper()
+    if clean_hook:
+        zone_top = 1110
+        zone_bottom = min(height - 510, 1410)
+        zone_h = max(180, zone_bottom - zone_top)
+
+        font, lines, font_size = _fit_gradient_hero_hook_text(
+            draw=draw,
+            text=clean_hook,
+            max_width=max_text_w,
+            max_height=zone_h,
+            config=cfg,
+        )
+        if lines:
+            line_gap = max(12, int(round(font_size * 0.28)))
+            metrics: list[tuple[str, int, int, int]] = []
+            for ln in lines:
+                bb = draw.textbbox((0, 0), ln, font=font)
+                metrics.append((ln, bb[2] - bb[0], bb[3] - bb[1], bb[1]))
+
+            total_text_h = sum(m[2] for m in metrics) + line_gap * max(0, len(metrics) - 1)
+            if kicker:
+                y_start = zone_top
+            else:
+                y_start = zone_top + max(0, min(36, (zone_h - total_text_h) // 4))
+            # Clamp bottom strictly <= zone_bottom (1410) so text stays well clear of y>=1460
+            if y_start + total_text_h > zone_bottom:
+                y_start = max(zone_top, zone_bottom - total_text_h)
+
+            y_cursor = y_start
+            for ln, _lw, lh, top_off in metrics:
+                draw_y = y_cursor - top_off
+                # Crisp black drop shadow + bold white text with subtle dark edge for vibrant contrast
+                draw.text((text_x + 3, draw_y + 4), ln, font=font, fill=(0, 0, 0, 230))
+                draw.text(
+                    (text_x, draw_y),
+                    ln,
+                    font=font,
+                    fill=(255, 255, 255, 255),
+                    stroke_width=2,
+                    stroke_fill=(8, 10, 16, 185),
                 )
                 y_cursor += lh + line_gap
 
@@ -838,6 +998,46 @@ def create_red_split_cover_thumbnail(
                     tmp.unlink()
                 except OSError:
                     pass
+    return out_path
+
+
+def create_gradient_hero_cover_thumbnail(
+    scene1_image_path: str | Path,
+    hook_text: str,
+    output_png: str | Path,
+    style_options: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Render Scene 1's vibrant gradient_hero_beatdrop poster frame cleanly as 1080x1920 cover.png."""
+    cfg = config or load_config()
+    width = int(cfg["video"]["width"])
+    height = int(cfg["video"]["height"])
+    opts = {**DEFAULT_GRADIENT_HERO_OPTIONS, **(style_options or {})}
+
+    out_path = Path(output_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_overlay = out_path.parent / "_tmp_gradient_hero_overlay.png"
+
+    try:
+        with Image.open(scene1_image_path) as raw:
+            base = ImageOps.fit(
+                raw.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS
+            ).convert("RGBA")
+        create_gradient_hero_overlay(
+            hook_text=hook_text,
+            output_png=tmp_overlay,
+            style_options=opts,
+            config=cfg,
+        )
+        with Image.open(tmp_overlay) as ov_img:
+            base = Image.alpha_composite(base, ov_img.convert("RGBA"))
+        base.convert("RGB").save(out_path, "PNG")
+    finally:
+        if tmp_overlay.exists():
+            try:
+                tmp_overlay.unlink()
+            except OSError:
+                pass
     return out_path
 
 
@@ -1565,7 +1765,8 @@ def _mix_and_normalize_audio(
     target_tp = float(video_cfg.get("target_tp", -1.5))
 
     is_red_split = style == "red_split_beatdrop"
-    use_beatdrop_audio = is_red_split or (beat_drop_sec is not None)
+    is_gradient_hero = style == "gradient_hero_beatdrop"
+    use_beatdrop_audio = is_red_split or is_gradient_hero or (beat_drop_sec is not None)
     mixed_raw = work_dir / "audio_mixed_raw.wav"
 
     opening_sfx_path: Path | None = None
@@ -1997,6 +2198,8 @@ def build_tiktok_video(
 
     style, style_opts = resolve_style_options(job)
     is_red_split = style == "red_split_beatdrop"
+    is_gradient_hero = style == "gradient_hero_beatdrop"
+    is_beatdrop_preset = is_red_split or is_gradient_hero
 
     # Validate scene images exist before spending TTS/render time
     scenes = job.get("scenes") or []
@@ -2044,7 +2247,7 @@ def build_tiktok_video(
     width = int(video_cfg.get("width", 1080))
     height = int(video_cfg.get("height", 1920))
     fps = int(video_cfg.get("fps", 30))
-    is_beatdrop_mode = is_red_split or (beat_drop_sec is not None)
+    is_beatdrop_mode = is_beatdrop_preset or (beat_drop_sec is not None)
     trans_dur = 0.18 if is_beatdrop_mode else float(video_cfg.get("transition_duration", 0.25))
     hook_text = str(job.get("hook_banner", "")).strip()
 
@@ -2090,6 +2293,29 @@ def build_tiktok_video(
                 height=height,
                 fps=fps,
             )
+        elif is_gradient_hero and idx == 0:
+            assert img_path is not None
+            canvas_png = clips_dir / "scene_01_canvas.png"
+            _prepare_scene_canvas(img_path, canvas_png, canvas_w=1620, canvas_h=2880)
+
+            gradient_overlay_png = work_dir / "gradient_hero_overlay.png"
+            create_gradient_hero_overlay(
+                hook_text=hook_text or str(job.get("product_name", "")),
+                output_png=gradient_overlay_png,
+                style_options=style_opts,
+                config=cfg,
+            )
+            _render_motion_scene_clip(
+                canvas_png=canvas_png,
+                output_mp4=clip_mp4,
+                duration=clip_dur,
+                motion_index=0,
+                width=width,
+                height=height,
+                fps=fps,
+                overlay_png=gradient_overlay_png,
+                opening_punch=True,
+            )
         else:
             assert img_path is not None
             canvas_png = clips_dir / f"scene_{idx + 1:02d}_canvas.png"
@@ -2101,7 +2327,7 @@ def build_tiktok_video(
                 label_overlay = clips_dir / f"scene_{idx + 1:02d}_label.png"
                 create_variant_label_overlay(label_text, label_overlay, config=cfg)
 
-            motion_idx = (idx - 1) if is_red_split else idx
+            motion_idx = (idx - 1) if is_beatdrop_preset else idx
             _render_motion_scene_clip(
                 canvas_png=canvas_png,
                 output_mp4=clip_mp4,
@@ -2111,13 +2337,13 @@ def build_tiktok_video(
                 height=height,
                 fps=fps,
                 overlay_png=label_overlay,
-                opening_punch=(not is_red_split and idx == 0),
+                opening_punch=(not is_beatdrop_preset and idx == 0),
             )
         scene_clips.append(clip_mp4)
 
     # 5. Create Pillow overlays (Hook Banner for standard + Bottom-Left CTA Yellow Cart Pointer) & Cover
     hook_png = work_dir / "hook_overlay.png"
-    if not is_red_split:
+    if not is_beatdrop_preset:
         create_hook_banner_overlay(hook_text, hook_png, config=cfg)
 
     cta_scenes = [sc for sc in timeline_scenes if sc.get("cta_arrow")]
@@ -2127,7 +2353,7 @@ def build_tiktok_video(
             cta_text = str(sc["cta_text"]).strip()
             break
     if not cta_text:
-        default_cta = "Bấm giỏ hàng góc trái chọn màu" if is_red_split else "BẤM GIỎ HÀNG GÓC TRÁI"
+        default_cta = "Bấm giỏ hàng góc trái chọn màu" if is_beatdrop_preset else "BẤM GIỎ HÀNG GÓC TRÁI"
         cta_text = str(job.get("cta_text", default_cta)).strip()
     cta_png = work_dir / "cta_overlay.png"
     if is_red_split:
@@ -2140,6 +2366,15 @@ def build_tiktok_video(
         create_red_split_cover_thumbnail(
             scene=scenes[0],
             job_dir=jdir,
+            hook_text=hook_text or str(job.get("product_name", "")),
+            output_png=cover_png,
+            style_options=style_opts,
+            config=cfg,
+        )
+    elif is_gradient_hero:
+        assert resolved_images[0] is not None
+        create_gradient_hero_cover_thumbnail(
+            scene1_image_path=resolved_images[0],
             hook_text=hook_text or str(job.get("product_name", "")),
             output_png=cover_png,
             style_options=style_opts,
@@ -2163,7 +2398,7 @@ def build_tiktok_video(
 
     next_idx = len(scene_clips)
     hook_idx: int | None = None
-    if not is_red_split:
+    if not is_beatdrop_preset:
         hook_idx = next_idx
         input_args.extend(["-loop", "1", "-t", f"{total_duration:.3f}", "-i", str(hook_png.resolve())])
         next_idx += 1
@@ -2196,9 +2431,9 @@ def build_tiktok_video(
             )
             current_v = out_label
 
-    # Overlay 5-second Hook Banner during Scene 1 (standard style only; red_split renders it in the red panel)
+    # Overlay 5-second Hook Banner during Scene 1 (standard style only; beatdrop presets render it in Scene 1)
     hook_end = min(float(video_cfg.get("hook_duration", 5.0)), float(timeline_scenes[0]["end"]))
-    if not is_red_split and hook_idx is not None and hook_text and hook_end > 0.2:
+    if not is_beatdrop_preset and hook_idx is not None and hook_text and hook_end > 0.2:
         fade_out_st = max(0.2, hook_end - 0.25)
         filter_parts.append(
             f"[{hook_idx}:v]format=rgba,fade=t=in:st=0:d=0.18:alpha=1,"

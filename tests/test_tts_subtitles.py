@@ -216,8 +216,9 @@ def _make_tone_mp3(path: Path, duration_sec: float, freq_hz: float = 340.0) -> P
 def test_config_tts_energetic_defaults() -> None:
     cfg = load_config()
     tts = cfg["tts"]
+    assert tts["default_voice"] == "vi-VN-NamMinhNeural"
     assert tts["voice_rate"] == "+24%"
-    assert tts["voice_pitch"] == "+5Hz"
+    assert tts["voice_pitch"] == "+3Hz"
     assert tts["gtts_tempo"] == pytest.approx(1.28)
     assert tts["hook_max_duration_sec"] == pytest.approx(9.5)
     assert tts["trim_silence"] is True
@@ -383,6 +384,45 @@ def test_edge_tts_retries_alternate_voice_and_multi_phrase_prosody(tmp_path: Pat
     assert len(res["boundaries"]) == 3
     assert res["boundaries"][1]["offset"] > res["boundaries"][0]["offset"]
     assert res["boundaries"][2]["offset"] > res["boundaries"][1]["offset"]
+
+
+def test_default_namminh_retries_hoaimy_on_1006_before_gtts(tmp_path: Path) -> None:
+    out_mp3 = tmp_path / "namminh_fallback.mp3"
+    calls: list[dict[str, str]] = []
+
+    async def _fake_edge(
+        text: str,
+        output_mp3: Path,
+        voice: str,
+        rate: str,
+        pitch: str = "+3Hz",
+        boundary: str = "SentenceBoundary",
+        **kwargs,
+    ):
+        calls.append({"text": text, "voice": voice, "rate": rate, "pitch": pitch, "boundary": boundary})
+        if voice == "vi-VN-NamMinhNeural":
+            raise RuntimeError("close code 1006: ConnectionClosedBeforeAudio")
+        _make_tone_mp3(output_mp3, duration_sec=0.8)
+        return [{"type": boundary, "offset": 0.0, "duration": 0.75, "text": text}]
+
+    with (
+        patch("src.tts_subtitles._synthesize_edge_tts_async", side_effect=_fake_edge),
+        patch("src.tts_subtitles.EDGE_RETRY_BACKOFF_SEC", 0.0),
+    ):
+        res = synthesize_scene_tts(
+            text="Áo khoác đứng form siêu đẹp! Xem ngay bốn phối màu nhé.",
+            output_mp3=out_mp3,
+        )
+
+    assert res["tts_engine"] == "edge-tts"
+    assert res["voice"] == "vi-VN-HoaiMyNeural"
+    assert out_mp3.exists()
+    # First phrase tried default vi-VN-NamMinhNeural twice, then fell back to vi-VN-HoaiMyNeural
+    assert [c["voice"] for c in calls[:2]] == ["vi-VN-NamMinhNeural", "vi-VN-NamMinhNeural"]
+    hoai_calls = [c for c in calls if c["voice"] == "vi-VN-HoaiMyNeural"]
+    assert len(hoai_calls) == 2
+    assert hoai_calls[0]["pitch"] == "+5Hz"  # +3Hz base + 2Hz exclamation boost
+    assert hoai_calls[1]["pitch"] == "+3Hz"  # closing statement keeps +3Hz base
 
 
 def test_clamp_audio_duration_clamps_long_hook_and_respects_cap(tmp_path: Path) -> None:

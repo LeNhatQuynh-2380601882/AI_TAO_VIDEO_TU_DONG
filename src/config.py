@@ -13,14 +13,20 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 
+SUPPORTED_STYLES: tuple[str, ...] = (
+    "standard",
+    "red_split_beatdrop",
+    "gradient_hero_beatdrop",
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "timezone": "Asia/Ho_Chi_Minh",
     "golden_hours": ["11:30", "19:30"],
     "min_lead_minutes": 10,
     "tts": {
-        "default_voice": "vi-VN-HoaiMyNeural",
+        "default_voice": "vi-VN-NamMinhNeural",
         "voice_rate": "+24%",
-        "voice_pitch": "+5Hz",
+        "voice_pitch": "+3Hz",
         "voice_volume": "+0%",
         "gtts_tempo": 1.28,
         "hook_max_duration_sec": 9.5,
