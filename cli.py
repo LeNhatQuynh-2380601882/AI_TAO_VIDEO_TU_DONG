@@ -8,6 +8,7 @@ Commands:
   publish-due          Publish due jobs via TikTok Inbox API or ready_to_post.txt fallback
   tiktok-auth-url      Generate TikTok OAuth v2 authorization URL
   tiktok-exchange-code Exchange OAuth authorization code for access/refresh tokens
+  tiktok-refresh-token Refresh TikTok OAuth access_token using refresh_token and update .env
   smoke-test           Run real end-to-end Vietnamese TTS + FFmpeg 1080x1920 render + QC test
 """
 
@@ -36,6 +37,7 @@ from src.scheduler_publish import (
     exchange_tiktok_code,
     list_queue,
     publish_due_jobs,
+    refresh_tiktok_access_token,
     schedule_job,
 )
 
@@ -227,7 +229,12 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
 def cmd_publish_due(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    summary = publish_due_jobs(queue_path=args.queue, config=cfg)
+    summary = publish_due_jobs(
+        queue_path=args.queue,
+        config=cfg,
+        env_file=args.env_file,
+        refresh_before_upload=args.refresh_token,
+    )
     if args.json:
         _print_json(summary)
     else:
@@ -264,6 +271,26 @@ def cmd_tiktok_exchange_code(args: argparse.Namespace) -> int:
         redirect_uri=args.redirect_uri,
     )
     _print_json(token_data)
+    return 0
+
+
+def cmd_tiktok_refresh_token(args: argparse.Namespace) -> int:
+    meta = refresh_tiktok_access_token(env_path=args.env_file)
+    safe_output = {
+        "ok": bool(meta.get("ok")),
+        "expires_in": meta.get("expires_in"),
+        "refresh_expires_in": meta.get("refresh_expires_in"),
+        "scope": meta.get("scope"),
+    }
+    if args.json:
+        _print_json(safe_output)
+    else:
+        print(
+            f"TikTok access token refreshed: ok={safe_output['ok']}, "
+            f"expires_in={safe_output['expires_in']}, "
+            f"refresh_expires_in={safe_output['refresh_expires_in']}, "
+            f"scope={safe_output['scope']}"
+        )
     return 0
 
 
@@ -434,6 +461,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pub = sub.add_parser("publish-due", help="Publish due scheduled jobs (TikTok Inbox API or ready_to_post.txt)")
     p_pub.add_argument("--queue", default=None, help="Optional path to queue.json")
+    p_pub.add_argument("--env-file", default=None, help="Optional path to .env file (defaults to project .env)")
+    p_pub.add_argument(
+        "--refresh-token",
+        action="store_true",
+        help="Proactively refresh TikTok access token before uploading due jobs",
+    )
     p_pub.add_argument("--json", action="store_true", help="Print JSON output")
     p_pub.set_defaults(func=cmd_publish_due)
 
@@ -451,6 +484,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_exch.add_argument("--redirect-uri", default=None, help="Redirect URI (defaults to .env)")
     p_exch.add_argument("--json", action="store_true", help="Print JSON output")
     p_exch.set_defaults(func=cmd_tiktok_exchange_code)
+
+    p_ref = sub.add_parser(
+        "tiktok-refresh-token",
+        help="Refresh TikTok OAuth access_token via refresh_token and atomically update .env",
+    )
+    p_ref.add_argument("--env-file", default=None, help="Optional path to .env file (defaults to project .env)")
+    p_ref.add_argument("--json", action="store_true", help="Print JSON output")
+    p_ref.set_defaults(func=cmd_tiktok_refresh_token)
 
     p_smoke = sub.add_parser("smoke-test", help="Run real end-to-end TTS + FFmpeg render + QC smoke test")
     p_smoke.add_argument("--job-dir", default=None, help="Optional output directory (default jobs/smoke_test_demo)")

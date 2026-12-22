@@ -92,7 +92,7 @@ def test_cli_schedule_queue_and_publish_due(
     items[0]["scheduled_at"] = "2020-01-01T11:30:00+07:00"
     write_json_atomic(qpath, items)
 
-    rc_pub = cli.main(["publish-due", "--queue", str(qpath), "--json"])
+    rc_pub = cli.main(["publish-due", "--queue", str(qpath), "--env-file", str(tmp_path / "no.env"), "--json"])
     assert rc_pub == 0
     pub_out = json.loads(capsys.readouterr().out)
     assert pub_out["processed_count"] == 1
