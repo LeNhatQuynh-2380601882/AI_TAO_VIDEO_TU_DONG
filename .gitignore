@@ -1,9 +1,30 @@
-.venv/
+# Secrets & credentials (NEVER commit!)
 .env
-jobs/
-queue.json
+.env.local
+.env.*.local
+*.token
+*.secret
+
+# Python environments & caches
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Local runtime state & generated media
+queue.json
+
+jobs/*
+!jobs/.gitkeep
+
+inbox/*
+!inbox/.gitkeep
+!inbox/README.txt
+!inbox/_done/
+inbox/_done/*
+!inbox/_done/.gitkeep
+
+# Temporary & backup files
 *.tmp
 *.bak

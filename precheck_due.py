@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
+VENV_PY = ROOT / ".venv" / "Scripts" / "python.exe"
+PY = VENV_PY if VENV_PY.exists() else Path(sys.executable)
 
 proc = subprocess.run(
     [str(PY), str(ROOT / "cli.py"), "queue", "--due-only", "--json"],

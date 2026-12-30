@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "description": "Portable Orca automations blueprint for TikTokAutoStudio. Replace <REPO_ROOT> with the absolute path of the cloned repository (setup.ps1 fills this automatically).",
+  "timezone": "Asia/Ho_Chi_Minh",
+  "automations": [
+    {
+      "id": "daily_tet_inbox_sprint",
+      "name": "Săn hàng Tết & tự dựng video inbox (08:00)",
+      "trigger": "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
+      "timezone": "Asia/Ho_Chi_Minh",
+      "runs_in": "new",
+      "results_to": "chat",
+      "precheck": null,
+      "precheck_timeout_seconds": null,
+      "prompt": "Daily 08:00 Tet TikTok Affiliate Sprint for TikTokAutoStudio (<REPO_ROOT>). Step 1: Check <REPO_ROOT>\\inbox\\ for any subfolder containing product images and a link.txt that has not yet been built under <REPO_ROOT>\\jobs\\. If found, process up to 2 pending product folders right now using <REPO_ROOT>\\skills\\tiktok-product-video\\SKILL.md and <REPO_ROOT>\\docs\\tiktok_creative_rules.md (rotate visual style across red_split_beatdrop / standard / gradient_hero_beatdrop, 3-second fast vi-VN-NamMinhNeural voice hook only then pure music beat-drop, natural candid athletic 6-pack and subtle blackwork tattoo styling, Policy Guard PASS, Technical QC PASS, auto-schedule into 11:30 or 19:30 slot, and move processed inbox subfolder to <REPO_ROOT>\\inbox\\_done\\). Step 2: Run a quick web search for trending Vietnam TikTok Shop Tet mens fashion bestsellers today (price 150k-450k VND, high commission potential) and give the owner 3 crisp product picks with exact TikTok Affiliate search keywords and a 3-second Hook angle for each. Reply concisely in Vietnamese."
+    },
+    {
+      "id": "tiktok_auto_publish_golden_hours",
+      "name": "TikTok auto-publish (golden hours)",
+      "trigger": "*/15 * * * *",
+      "timezone": "Asia/Ho_Chi_Minh",
+      "runs_in": "new",
+      "results_to": "chat",
+      "precheck": "<REPO_ROOT>\\.venv\\Scripts\\python.exe <REPO_ROOT>\\precheck_due.py",
+      "precheck_timeout_seconds": 60,
+      "prompt": "TikTok auto-publish run for TikTokAutoStudio (<REPO_ROOT>). A precheck already confirmed at least one queued job is due. 1) Run: <REPO_ROOT>\\.venv\\Scripts\\python.exe <REPO_ROOT>\\cli.py publish-due --json . 2) For each job, report to the owner in Vietnamese, concisely. If it was uploaded to the TikTok Inbox/Drafts via the API: say the video is in the TikTok app inbox/drafts; the owner opens it, adds the TikTok Shop product (give the cart link from the job) and posts; give the caption and hashtags to paste. If it is ready_for_manual_upload (no TikTok token yet): give clickable file:/// links to final.mp4 and cover.png, the caption and hashtags, the cart link, and the path to ready_to_post.txt; remind once that adding TikTok API keys to <REPO_ROOT>\\.env (see README.md) pushes future videos straight to the TikTok inbox. If publishing failed: give the error in one line and the fix; do not retry in a loop. 3) Never print or store any token from .env. Do not change code in <REPO_ROOT>; if code is broken, say so and stop."
+    }
+  ]
+}
